@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GenshinTrack v7.2 — Dashboard Farming PG & Armi 5★</title>
+  <link rel="stylesheet" href="/static/style.css?v=7.2.5" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="star">✦</span>
+      <div>
+        <h1>GenshinTrack <span class="tag">DB v7.2</span></h1>
+        <p class="subtitle">Wayland OCR Farming Tracker — Personaggi & Armi 5★ (EN / IT)</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <div id="ws-badge" class="badge badge-warn">● Connessione...</div>
+      <button id="btn-toggle-capture" class="btn btn-outline" onclick="toggleCapture()">
+        OCR: ...
+      </button>
+      <button type="button" class="btn btn-outline" onclick="calibrateRoiFromUI()" title="Seleziona col mouse il rettangolo dell'area dei drop sullo schermo">
+        🎯 Calibra ROI
+      </button>
+      <button type="button" id="btn-sync-catalog" class="btn btn-outline" onclick="syncCatalogFromUI()" title="Sincronizza online nuovi Personaggi, Armi 5★ e Materiali da Project Amber / Yatta">
+        🔄 Aggiorna DB
+      </button>
+      <select id="hud-mode-select" class="input-select" onchange="updateHudConfigFromUI()" title="Visibilità Overlay In-Game">
+        <option value="always">👁 HUD: Sempre Visibile</option>
+        <option value="autohide">👁 HUD: Auto-Hide</option>
+        <option value="hidden">👁 HUD: Nascosto</option>
+      </select>
+      <select id="hud-anchor-select" class="input-select" onchange="updateHudConfigFromUI()" title="Posizione Overlay In-Game">
+        <option value="top-center">📍 HUD: Alto Centro</option>
+        <option value="top-left">📍 HUD: Alto Sinistra</option>
+        <option value="top-right">📍 HUD: Alto Destra</option>
+        <option value="bottom-center">📍 HUD: Basso Centro</option>
+        <option value="bottom-left">📍 HUD: Basso Sinistra</option>
+        <option value="bottom-right">📍 HUD: Basso Destra</option>
+        <option value="center-left">📍 HUD: Centro Sinistra</option>
+        <option value="center-right">📍 HUD: Centro Destra</option>
+      </select>
+      <button type="button" class="btn btn-outline" onclick="openHudCustomizerModal()" title="Personalizza struttura, dimensioni, trasparenza e margini dell'HUD">
+        🎛️ Personalizza HUD
+      </button>
+      <select id="lang-select" class="input-select" onchange="setDisplayLang(this.value)">
+        <option value="bilingual">Lingua: EN + IT</option>
+        <option value="en">Lingua: English</option>
+        <option value="it">Lingua: Italiano</option>
+      </select>
+      <button class="btn btn-gold" onclick="openTrackerModal(null, 'character')">
+        + Nuovo PG
+      </button>
+      <button class="btn btn-gold" onclick="openTrackerModal(null, 'weapon')">
+        + Nuova Arma 5★
+      </button>
+      <button type="button" class="btn btn-outline" onclick="minimizeToTrayFromUI()" title="Nasconde la finestra nella System Tray lasciando attivi l'OCR e l'HUD in gioco">
+        🗕 Solo HUD
+      </button>
+    </div>
+  </header>
+
+  <div id="live-toast" class="live-toast hidden"></div>
+
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="tab-characters" onclick="switchTab('tab-characters')">
+      Personaggi & Armi 5★
+    </button>
+    <button class="tab-btn" data-tab="tab-inventory" onclick="switchTab('tab-inventory')">
+      Catalogo & Inventario Materiali (v7.2)
+    </button>
+    <button class="tab-btn" data-tab="tab-logs" onclick="switchTab('tab-logs')">
+      Storico Raccolta (Live OCR)
+    </button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: CHARACTERS & 5* WEAPONS -->
+    <section id="tab-characters" class="tab-panel active">
+      <div class="panel-header">
+        <div>
+          <h2>Personaggi & Armi 5★ Monitorati</h2>
+          <p class="muted">Attiva "👁 HUD: ON" per mostrare il personaggio o l'arma 5★ nell'overlay in sovrimpressione.</p>
+        </div>
+        <div class="quick-sim">
+          <select id="entry-type-filter" class="input-select" onchange="renderCharacters()">
+            <option value="all">Mostra: Tutti (PG + Armi 5★)</option>
+            <option value="character">Solo Personaggi</option>
+            <option value="weapon">Solo Armi 5★</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="aggregated-summary-box" class="aggregated-summary-box hidden"></div>
+
+      <div id="characters-grid" class="characters-grid"></div>
+    </section>
+
+    <!-- TAB 2: INVENTORY & MATERIALS CATALOG -->
+    <section id="tab-inventory" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Catalogo Materiali Potenziamento PG & Armi (Genshin 7.2)</h2>
+          <p class="muted">Modifica le quantità possedute con i tasti rapidi (-1 / +1 / +10) o digitando il valore: si sincronizza in automatico con i PG e l'HUD.</p>
+        </div>
+        <div class="filter-bar">
+          <button
+            type="button"
+            id="btn-inv-tracked-only"
+            class="btn btn-outline"
+            onclick="toggleInventoryTrackedOnly()"
+          >
+            ★ Solo Tracciati / Posseduti: OFF
+          </button>
+          <input
+            type="text"
+            id="inv-search"
+            class="input-text"
+            placeholder="Cerca materiale in Inglese o Italiano..."
+            oninput="renderInventory()"
+          />
+          <select id="inv-category" class="input-select" onchange="renderInventory()">
+            <option value="all">Tutte le categorie</option>
+            <option value="local_specialty">Specialità Locali (PG)</option>
+            <option value="mob_drop">Drop Mob Comuni & Elite (PG + Armi)</option>
+            <option value="boss">Materiali Boss (PG)</option>
+            <option value="weapon_material">Materiali Dominio Armi</option>
+            <option value="talent">Libri & Materiali Talenti</option>
+            <option value="custom">Custom</option>
+          </select>
+          <button class="btn btn-gold" onclick="openMaterialModal()">+ Aggiungi Materiale</button>
+        </div>
+      </div>
+
+      <div id="inventory-grid" class="inventory-grid"></div>
+    </section>
+
+    <!-- TAB 3: RECENT LOOT LOGS -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Storico Drop Rilevati</h2>
+          <p class="muted">Ultimi materiali riconosciuti a schermo dall'OCR o registrati manualmente.</p>
+        </div>
+        <button class="btn btn-outline" onclick="loadRecentLoot()">Aggiorna</button>
+      </div>
+
+      <div class="table-wrap">
+        <table class="logs-table">
+          <thead>
+            <tr>
+              <th>Orario</th>
+              <th>Materiale (EN / IT)</th>
+              <th>Quantità</th>
+              <th>Testo Letto (OCR)</th>
+            </tr>
+          </thead>
+          <tbody id="logs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: VISUAL BUILDER FOR CHARACTER OR 5* WEAPON -->
+  <div id="char-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCharacterModal()">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div class="modal-header-left">
+          <h3 id="char-modal-title">Configura Personaggio / Arma 5★</h3>
+          <div class="kind-pills">
+            <button type="button" id="kind-btn-character" class="pill-btn active" onclick="setModalEntryKind('character')">
+              👤 Personaggio
+            </button>
+            <button type="button" id="kind-btn-weapon" class="pill-btn" onclick="setModalEntryKind('weapon')">
+              ⚔️ Arma 5★
+            </button>
+          </div>
+        </div>
+        <button class="btn-close" onclick="closeCharacterModal()">✕</button>
+      </div>
+
+      <div class="modal-split-body">
+        <!-- COLONNA SINISTRA: SELETTORE VISUALE (PG/Armi Ufficiali oppure Famiglie di Materiali Raggruppate) -->
+        <div class="picker-column">
+          <div class="picker-tabs">
+            <button type="button" id="picker-tab-official" class="picker-tab active" onclick="setPickerTab('official')">
+              ✦ Scegli PG / Arma 7.2
+            </button>
+            <button type="button" id="picker-tab-materials" class="picker-tab" onclick="setPickerTab('materials')">
+              🎒 Scegli Materiali (Famiglie)
+            </button>
+          </div>
+
+          <!-- PANE 1: VISUAL GRID DI PERSONAGGI O ARMI 5* UFFICIALI -->
+          <div id="picker-pane-official" class="picker-pane">
+            <div class="picker-search-bar">
+              <input
+                type="text"
+                id="official-char-filter"
+                class="input-text full-width"
+                placeholder="🔍 Cerca personaggio o arma 5★ per nome..."
+                oninput="renderOfficialVisualGrid()"
+              />
+            </div>
+            <div id="official-visual-grid" class="visual-picker-grid"></div>
+          </div>
+
+          <!-- PANE 2: VISUAL GRID DI FAMIGLIE DI MATERIALI (1 icona per famiglia, calcola tutte le rarità in automatico!) -->
+          <div id="picker-pane-materials" class="picker-pane hidden">
+            <div class="picker-search-bar">
+              <input
+                type="text"
+                id="modal-mat-search"
+                class="input-text full-width"
+                placeholder="🔍 Cerca famiglia di materiali (clicca 1 volta per aggiungere tutte le rarità necessarie)..."
+                oninput="renderModalMaterialCatalog()"
+              />
+              <div class="cat-pills">
+                <button type="button" class="cat-pill active" data-cat="all" onclick="setModalMatCat('all')">Tutti</button>
+                <button type="button" class="cat-pill" data-cat="local_specialty" onclick="setModalMatCat('local_specialty')">Specialità</button>
+                <button type="button" class="cat-pill" data-cat="boss_world" onclick="setModalMatCat('boss_world')">Boss Ascensione</button>
+                <button type="button" class="cat-pill" data-cat="mob_drop" onclick="setModalMatCat('mob_drop')">Famiglie Mob / Elite</button>
+                <button type="button" class="cat-pill" data-cat="talent" onclick="setModalMatCat('talent')">Set Libri Talenti</button>
+                <button type="button" class="cat-pill" data-cat="boss_weekly" onclick="setModalMatCat('boss_weekly')">Boss Settimanali</button>
+                <button type="button" class="cat-pill" data-cat="weapon_material" onclick="setModalMatCat('weapon_material')">Set Dominio Armi</button>
+              </div>
+            </div>
+            <div id="modal-mat-visual-grid" class="visual-picker-grid"></div>
+          </div>
+        </div>
+
+        <!-- COLONNA DESTRA: IDENTITÀ, SELETTORE LIVELLO & TALENTI, E LISTA MATERIALI CALCOLATI -->
+        <div class="summary-column">
+          <div class="summary-identity-card">
+            <img id="modal-avatar-preview" src="" class="char-avatar-lg" alt="Preview" />
+            <div class="summary-inputs">
+              <input
+                type="text"
+                id="char-name-input"
+                class="input-text full-width"
+                placeholder="Nome Personaggio o Arma 5★ (es. Zhongli, PG Custom...)"
+              />
+              <input
+                type="text"
+                id="char-avatar-input"
+                class="input-text full-width input-sm"
+                placeholder="URL Immagine (automatico per ufficiali, o incolla URL per Custom)"
+                oninput="updateAvatarPreviewFromInput()"
+              />
+              <div class="form-row-inline">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="char-custom-input" />
+                  Custom / Non Uscito
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="char-active-input" checked />
+                  👁 Mostra su HUD
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- SELETTORE LIVELLO (ATTUALE -> OBIETTIVO) E LIVELLO TALENTI -->
+          <div class="level-scaler-box">
+            <div class="scaler-row">
+              <label>Ascensione / Liv.:</label>
+              <div class="talent-selects" style="flex:1; justify-content:flex-end;">
+                <select id="current-asc-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Fase di Ascensione Attuale">
+                  <option value="0" selected>Da: Liv. 1–20 (0★)</option>
+                  <option value="1">Da: Liv. 20–40 (1★)</option>
+                  <option value="2">Da: Liv. 40–50 (2★)</option>
+                  <option value="3">Da: Liv. 50–60 (3★)</option>
+                  <option value="4">Da: Liv. 60–70 (4★)</option>
+                  <option value="5">Da: Liv. 70–80 (5★)</option>
+                  <option value="6">Da: Liv. 80–90 (6★)</option>
+                </select>
+                <span class="muted">→</span>
+                <select id="target-asc-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Fase di Ascensione Obiettivo">
+                  <option value="0">A: Liv. 20 (0★)</option>
+                  <option value="1">A: Liv. 40 (1★)</option>
+                  <option value="2">A: Liv. 50 (2★)</option>
+                  <option value="3">A: Liv. 60 (3★)</option>
+                  <option value="4">A: Liv. 70 (4★)</option>
+                  <option value="5">A: Liv. 80 (5★)</option>
+                  <option value="6" selected>A: Liv. 90 (6★ Max)</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="talent-scaler-section" class="talent-scaler-section">
+              <div class="scaler-row">
+                <label>Talenti Attuali (NA/E/Q):</label>
+                <div class="talent-selects">
+                  <select id="cur-talent-na-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Attacco Normale Attuale"></select>
+                  <select id="cur-talent-e-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Abilità Elementale (E) Attuale"></select>
+                  <select id="cur-talent-q-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Tripudio Elementale (Q) Attuale"></select>
+                </div>
+              </div>
+              <div class="scaler-row">
+                <label>Talenti Obiettivo (NA/E/Q):</label>
+                <div class="talent-selects">
+                  <select id="talent-na-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Attacco Normale Obiettivo"></select>
+                  <select id="talent-e-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Abilità Elementale (E) Obiettivo"></select>
+                  <select id="talent-q-select" class="input-select input-sm" onchange="onScalingParamsChanged()" title="Tripudio Elementale (Q) Obiettivo"></select>
+                </div>
+              </div>
+              <div class="talent-presets">
+                <span class="muted" style="font-size:11px;">Target rapidi:</span>
+                <button type="button" class="cat-pill" onclick="setTalentLevels(1,1,1)">1-1-1 (No Talenti)</button>
+                <button type="button" class="cat-pill" onclick="setTalentLevels(1,8,8)">1-8-8</button>
+                <button type="button" class="cat-pill" onclick="setTalentLevels(6,8,8)">6-8-8</button>
+                <button type="button" class="cat-pill" onclick="setTalentLevels(8,8,8)">8-8-8</button>
+                <button type="button" class="cat-pill" onclick="setTalentLevels(9,9,9)">9-9-9</button>
+                <button type="button" class="cat-pill" onclick="setTalentLevels(10,10,10)">10-10-10 (Max)</button>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;margin-top:4px;">
+              <button
+                type="button"
+                class="btn btn-sm btn-outline"
+                style="border-color:var(--gold);color:var(--gold);font-size:11px;"
+                onclick="consumeCurrentProgressStepFromModal()"
+                title="Hai appena portato il PG/Arma in gioco al livello/talenti indicati in 'Da'? Clicca qui per sottrarre automaticamente dall'inventario i materiali spesi e salvare solo quelli restanti!"
+              >
+                ⚡ Ho salito in gioco fino a "Da": Sottrai Spesi dall'Inventario & Ricalcola
+              </button>
+            </div>
+          </div>
+
+          <div class="goals-builder-header">
+            <h4>Materiali Calcolati (<span id="selected-goals-count">0</span>)</h4>
+            <button type="button" class="btn btn-sm btn-outline" onclick="setPickerTab('materials')">
+              + Scegli Famiglie Materiali
+            </button>
+          </div>
+
+          <div id="modal-goals-list" class="modal-goals-list"></div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="closeCharacterModal()">Annulla</button>
+        <button class="btn btn-gold" onclick="saveCharacterFromModal()">✓ Salva nel Tracker</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD NEW MATERIAL -->
+  <div id="mat-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeMaterialModal()">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Aggiungi Nuovo Materiale al Catalogo OCR</h3>
+        <button class="btn-close" onclick="closeMaterialModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>Nome in Inglese (usato quando giochi in EN)</label>
+          <input type="text" id="mat-en-input" class="input-text" placeholder="Es. Glowing Hornshroom" />
+        </div>
+        <div class="form-row">
+          <label>Nome in Italiano (usato quando giochi la storia in IT)</label>
+          <input type="text" id="mat-it-input" class="input-text" placeholder="Es. Cornofungo luminescente" />
+        </div>
+        <div class="form-row">
+          <label>Categoria</label>
+          <select id="mat-cat-input" class="input-select">
+            <option value="local_specialty">Specialità Locale (PG — 168x)</option>
+            <option value="mob_drop">Drop Mob Comune / Elite (PG & Armi)</option>
+            <option value="boss">Materiale Boss (PG — 46x)</option>
+            <option value="weapon_material">Materiale Dominio Armi</option>
+            <option value="talent">Libro / Materiale Talenti</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>Quantità già posseduta in inventario</label>
+          <input type="number" id="mat-qty-input" class="input-text" value="0" min="0" />
+        </div>
+        <div class="form-row">
+          <label>URL Immagine / Icona (opzionale)</label>
+          <input type="text" id="mat-icon-input" class="input-text" placeholder="https://..." />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" onclick="closeMaterialModal()">Annulla</button>
+        <button class="btn btn-gold" onclick="saveNewMaterial()">Aggiungi al Database</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: PERSONALIZZAZIONE COMPLETA HUD OVERLAY -->
+  <div id="hud-customizer-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width: 660px;">
+      <div class="modal-header">
+        <h3>🎛️ Personalizzazione Completa HUD In-Game</h3>
+        <button class="btn-close" onclick="closeHudCustomizerModal()">✕</button>
+      </div>
+      <div class="modal-body" style="display: flex; flex-direction: column; gap: 16px;">
+        <p class="muted" style="margin: 0;">
+          Ogni modifica viene applicata <strong>in tempo reale</strong> sull'overlay sopra il gioco!
+        </p>
+
+        <!-- 1. POSIZIONE & MARGINI -->
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 12px;">
+          <div style="font-weight: 700; color: var(--gold); margin-bottom: 10px;">📍 1. Posizione &amp; Margini sullo Schermo</div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="form-row" style="margin:0;">
+              <label>Punto di Ancoraggio</label>
+              <select id="hc-anchor" class="input-select" onchange="saveHudCustomConfig()">
+                <option value="top-center">Alto Centro (Consigliato)</option>
+                <option value="top-left">Alto Sinistra</option>
+                <option value="top-right">Alto Destra</option>
+                <option value="bottom-center">Basso Centro</option>
+                <option value="bottom-left">Basso Sinistra</option>
+                <option value="bottom-right">Basso Destra</option>
+                <option value="center-left">Centro Sinistra (Lato SX)</option>
+                <option value="center-right">Centro Destra (Lato DX)</option>
+              </select>
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label>Visibilità &amp; Auto-Hide</label>
+              <div style="display:flex; gap:6px;">
+                <select id="hc-mode" class="input-select" style="flex:1;" onchange="saveHudCustomConfig()">
+                  <option value="always">Sempre Visibile</option>
+                  <option value="autohide">Auto-Hide al Drop</option>
+                  <option value="hidden">Nascosto</option>
+                </select>
+                <input type="number" id="hc-autohide-sec" class="input-text" style="width:68px;" min="2" max="30" value="6" title="Secondi prima di nascondere l'HUD in modalità Auto-Hide" onchange="saveHudCustomConfig()" />
+              </div>
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label>Margine Orizzontale X: <strong id="hc-offset-x-val">0 px</strong></label>
+              <input type="range" id="hc-offset-x" min="0" max="900" step="4" value="0" oninput="document.getElementById('hc-offset-x-val').textContent=this.value+' px'; saveHudCustomConfig()" />
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label>Margine Verticale Y: <strong id="hc-offset-y-val">8 px</strong></label>
+              <input type="range" id="hc-offset-y" min="0" max="600" step="2" value="8" oninput="document.getElementById('hc-offset-y-val').textContent=this.value+' px'; saveHudCustomConfig()" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. DIMENSIONI & TRASPARENZA -->
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 12px;">
+          <div style="font-weight: 700; color: var(--gold); margin-bottom: 10px;">📐 2. Dimensioni &amp; Stile Visivo</div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+            <div class="form-row" style="margin:0;">
+              <label>Dimensione / Scala HUD: <strong id="hc-scale-val">100%</strong></label>
+              <input type="range" id="hc-scale" min="65" max="160" step="5" value="100" oninput="document.getElementById('hc-scale-val').textContent=this.value+'%'; saveHudCustomConfig()" />
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label>Opacità Sfondo: <strong id="hc-opacity-val">82%</strong></label>
+              <input type="range" id="hc-opacity" min="0" max="100" step="2" value="82" oninput="document.getElementById('hc-opacity-val').textContent=this.value+'%'; saveHudCustomConfig()" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. STRUTTURA & LAYOUT -->
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 12px;">
+          <div style="font-weight: 700; color: var(--gold); margin-bottom: 10px;">🧩 3. Struttura &amp; Contenuti dell'HUD</div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 12px;">
+            <div class="form-row" style="margin:0;">
+              <label>Disposizione</label>
+              <select id="hc-orientation" class="input-select" onchange="saveHudCustomConfig()">
+                <option value="horizontal">↔ Barra Orizzontale</option>
+                <option value="vertical">↕ Colonna Verticale</option>
+              </select>
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label>Raggruppamento</label>
+              <select id="hc-grouping" class="input-select" onchange="saveHudCustomConfig()">
+                <option value="family">Per Famiglia (Compatto)</option>
+                <option value="individual">Materiali Separati</option>
+              </select>
+            </div>
+            <div class="form-row" style="margin:0;">
+              <label>Max Elementi per Riga</label>
+              <input type="number" id="hc-max-row" class="input-text" min="1" max="16" value="8" onchange="saveHudCustomConfig()" />
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+              <input type="checkbox" id="hc-show-names" onchange="saveHudCustomConfig()" />
+              <span>Mostra Nomi dei Materiali accanto alle icone</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+              <input type="checkbox" id="hc-show-bars" checked onchange="saveHudCustomConfig()" />
+              <span>Mostra Barre di Progresso sotto i numeri</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+              <input type="checkbox" id="hc-show-alchemy" checked onchange="saveHudCustomConfig()" />
+              <span>Mostra Bonus Alchimia 3→1 (<code>⚗+N</code>)</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+              <input type="checkbox" id="hc-show-completed" onchange="saveHudCustomConfig()" />
+              <span>Mostra anche i materiali già completati</span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button class="btn btn-outline" onclick="resetHudCustomConfig()">↺ Ripristina Default</button>
+        <button class="btn btn-gold" onclick="closeHudCustomizerModal()">✓ Chiudi</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=7.2.7"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+{
+  "x": 2913,
+  "y": 627,
+  "width": 518,
+  "height": 605,
+  "monitor": "DP-3",
+  "threshold": 210,
+  "hud_mode": "always",
+  "hud_anchor": "top-left",
+  "hud_autohide_sec": 8,
+  "hud_orientation": "horizontal",
+  "hud_grouping": "family",
+  "hud_max_per_row": 8,
+  "hud_scale": 110,
+  "hud_bg_opacity": 46,
+  "hud_offset_x": 536,
+  "hud_offset_y": 14,
+  "hud_show_names": false,
+  "hud_show_bars": false,
+  "hud_show_alchemy": true,
+  "hud_show_completed": false
+}

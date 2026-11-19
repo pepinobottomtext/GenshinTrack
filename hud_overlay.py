@@ -190,7 +190,8 @@ def find_gdk_monitor(target_x: int = 2880, roi_x: Optional[int] = None, roi_y: O
     if not display:
         return None
     if roi_x is None or roi_y is None:
-        cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roi_config.json")
+        data_dir = os.environ.get("GENSHINTRACK_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+        cfg_path = os.path.join(data_dir, "roi_config.json")
         if os.path.exists(cfg_path):
             try:
                 with open(cfg_path, "r", encoding="utf-8") as f:

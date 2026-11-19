@@ -31,7 +31,7 @@ def get_hyprland_monitors() -> list:
 
 
 def get_genshin_window() -> Optional[Dict]:
-    """Cerca la finestra di Genshin Impact tra i client di Hyprland."""
+    """Cerca la finestra reale del gioco Genshin Impact tra i client di Hyprland (escludendo browser e tracker)."""
     try:
         res = subprocess.run(
             ["hyprctl", "clients", "-j"],
@@ -42,18 +42,23 @@ def get_genshin_window() -> Optional[Dict]:
         )
         clients = json.loads(res.stdout.decode("utf-8"))
         for c in clients:
-            cls = (c.get("class") or "").lower()
-            title = (c.get("title") or "").lower()
-            if "genshinimpact" in cls or "genshin impact" in title:
+            cls = (c.get("class") or "").strip().lower()
+            title = (c.get("title") or "").strip().lower()
+            if "genshintrack" in cls or "genshintrack" in title or "firefox" in cls or "chrome" in cls or "brave" in cls:
+                continue
+            if "genshinimpact" in cls or title == "genshin impact":
                 at = c.get("at", [0, 0])
                 size = c.get("size", [1920, 1080])
-                return {
-                    "x": int(at[0]),
-                    "y": int(at[1]),
-                    "width": int(size[0]),
-                    "height": int(size[1]),
-                    "title": c.get("title"),
-                }
+                if int(size[0]) >= 1280 and int(size[1]) >= 720:
+                    return {
+                        "x": int(at[0]),
+                        "y": int(at[1]),
+                        "width": int(size[0]),
+                        "height": int(size[1]),
+                        "title": c.get("title"),
+                        "address": c.get("address"),
+                        "class": c.get("class"),
+                    }
     except Exception:
         pass
     return None
@@ -62,12 +67,12 @@ def get_genshin_window() -> Optional[Dict]:
 def resolve_target_surface(monitor_name: Optional[str] = "DP-3", prefer_game_window: bool = True) -> Dict[str, int]:
     """
     Determina l'area di gioco (offset x, y globali e risoluzione width, height).
-    1. Se Genshin Impact è aperto e prefer_game_window=True, usa la geometria della finestra.
-    2. Altrimenti cerca il monitor specificato (default: DP-3) o il monitor con refresh rate più alto.
+    1. Se Genshin Impact è aperto, usa la geometria della finestra del gioco.
+    2. Altrimenti cerca il monitor specificato (default: DP-3) tramite hyprctl.
     """
     if prefer_game_window:
         win = get_genshin_window()
-        if win and win["width"] > 0 and win["height"] > 0:
+        if win and win["width"] >= 1280 and win["height"] >= 720:
             return win
 
     monitors = get_hyprland_monitors()
@@ -82,8 +87,8 @@ def resolve_target_surface(monitor_name: Optional[str] = "DP-3", prefer_game_win
                         "width": int(round(m["width"] / scale)),
                         "height": int(round(m["height"] / scale)),
                     }
-        # Fallback: monitor attualmente in focus o con refreshRate maggiore
-        best = max(monitors, key=lambda m: (bool(m.get("focused")), float(m.get("refreshRate", 0))))
+        # Fallback: monitor con x=2880 (tipico DP-3) o con refreshRate maggiore
+        best = max(monitors, key=lambda m: (m.get("name") == "DP-3", float(m.get("refreshRate", 0))))
         scale = float(best.get("scale") or 1.0)
         return {
             "x": int(best["x"]),
@@ -92,6 +97,9 @@ def resolve_target_surface(monitor_name: Optional[str] = "DP-3", prefer_game_win
             "height": int(round(best["height"] / scale)),
         }
 
+    # Fallback se hyprctl non risponde ma sappiamo che DP-3 è a 2880,0 2560x1440
+    if monitor_name == "DP-3":
+        return {"x": 2880, "y": 0, "width": 2560, "height": 1440}
     return {"x": 0, "y": 0, "width": 1920, "height": 1080}
 
 

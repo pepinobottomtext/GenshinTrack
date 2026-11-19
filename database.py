@@ -12,7 +12,9 @@ from typing import Any, Dict, List, Optional
 
 from materials_db import MATERIALS_CATALOG
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "genshin_tracker.db")
+_DATA_DIR = os.environ.get("GENSHINTRACK_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+os.makedirs(_DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(_DATA_DIR, "genshin_tracker.db")
 
 # Materiali superflui (cibo/minerali grezzi) da rimuovere se presenti da versioni precedenti
 SUPERFLUOUS_MATERIAL_IDS = (

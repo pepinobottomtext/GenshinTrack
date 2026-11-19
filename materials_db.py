@@ -14,7 +14,20 @@ import re
 from typing import Dict, List, Optional, Tuple
 from rapidfuzz import fuzz, process
 
-CATALOG_JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "genshin_7_2_catalog.json")
+import shutil
+
+_BUNDLE_CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "genshin_7_2_catalog.json")
+_DATA_DIR = os.environ.get("GENSHINTRACK_DATA_DIR")
+if _DATA_DIR:
+    os.makedirs(_DATA_DIR, exist_ok=True)
+    CATALOG_JSON_PATH = os.path.join(_DATA_DIR, "genshin_7_2_catalog.json")
+    if not os.path.exists(CATALOG_JSON_PATH) and os.path.exists(_BUNDLE_CATALOG_PATH):
+        try:
+            shutil.copy2(_BUNDLE_CATALOG_PATH, CATALOG_JSON_PATH)
+        except Exception:
+            CATALOG_JSON_PATH = _BUNDLE_CATALOG_PATH
+else:
+    CATALOG_JSON_PATH = _BUNDLE_CATALOG_PATH
 
 
 def load_catalog_from_json() -> Dict[str, Dict[str, str]]:
@@ -48,7 +61,7 @@ class BilingualMaterialMatcher:
                     self.alias_to_id[alias] = mat_id
         self.choices: List[str] = list(self.alias_to_id.keys())
 
-    def match_line(self, raw_line: str) -> Optional[Tuple[str, str, int, float]]:
+    def match_line(self, raw_line: str, require_qty: bool = True) -> Optional[Tuple[str, str, int, float]]:
         """
         Analizza una riga OCR.
         Restituisce (material_id, matched_alias, quantity, score) oppure None.
@@ -58,15 +71,28 @@ class BilingualMaterialMatcher:
             return None
 
         qty = 1
-        qty_match = re.search(r"[+x×]\s*(\d+)\s*$", text, re.IGNORECASE)
+        # Estrae la quantità in fondo alla riga anche quando il simbolo '×' o lo spazio sparisce
+        # (es. 'Hollow Root of Life 3', '→·Chimeric Core2', 'Golden Fern1', 'Chimeric Core  5 /').
+        qty_match = re.search(
+            r"(?:[+x×:•·~\"'\-]\s*|\s+|(?<=[A-Za-zà-ú]))(\d{1,2})\s*[^A-Za-z0-9]*$",
+            text,
+            re.IGNORECASE,
+        )
         if qty_match:
             try:
-                qty = max(1, int(qty_match.group(1)))
+                parsed_q = int(qty_match.group(1))
+                if 1 <= parsed_q <= 99:
+                    qty = parsed_q
             except ValueError:
                 qty = 1
 
-        # Rimuovi suffissi quantità (es. '× 1', '- 1', '+ 1', ' 1') e simboli di bordo
-        clean_name = re.sub(r"[\s\-+x×•·]+\d+\s*$", "", text, flags=re.IGNORECASE).strip()
+        # Rimuovi suffissi quantità (es. '× 1', ' 3', 'Core2' -> 'Core') e simboli di bordo
+        clean_name = re.sub(
+            r"(?:[\s\-+x×•·:.,;\"'`~|()\[\]#/\\*]*\d{1,2}\s*[^A-Za-z0-9]*)$",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        ).strip()
         clean_name = re.sub(
             r"^[+x×\d\s\-_•·:.,;\"'`~|()\[\]#/\\]+|[+x×\d\s\-_•·:.,;\"'`~|()\[\]#/\\]+$",
             "",
@@ -76,7 +102,7 @@ class BilingualMaterialMatcher:
         # Rimuovi eventuale singolo carattere iniziale generato dal bordo dell'icona a sinistra
         # es. 'S Fairy Wormwood' -> 'Fairy Wormwood', 'SFairy Wormwood' -> 'Fairy Wormwood'
         clean_name = re.sub(r"^[A-Za-z]\s+(?=[A-ZÀ-Úa-zà-ú]{3,})", "", clean_name).strip()
-        clean_name = re.sub(r"^S(?=[A-Z][a-z]{2,})", "", clean_name).strip()
+        clean_name = re.sub(r"^[A-Za-z](?=[A-Z][a-z]{2,})", "", clean_name).strip()
 
         if len(clean_name) < 4 or len(clean_name) > 42:
             return None
@@ -91,5 +117,12 @@ class BilingualMaterialMatcher:
             return None
 
         matched_alias, score, _ = res
+        # Nei banner di raccolta reali di Genshin Impact c'è SEMPRE la quantità finale (es. 'Flockingweed × 1',
+        # 'Accreted Mass 1', 'Chimeric Core 2'). Solo i materiali col nome molto lungo (>= 19 caratteri,
+        # es. 'Ethereal Glimmershard', 'Symbiotic Chimeric Nucleus') possono avere il numero tagliato dal box.
+        # Se un nome corto (< 19 caratteri) compare SENZA numero, è l'etichetta 3D dell'oggetto a terra prima di premere F!
+        if require_qty and qty_match is None and len(matched_alias) < 19:
+            return None
+
         mat_id = self.alias_to_id[matched_alias]
         return mat_id, matched_alias, qty, float(score)

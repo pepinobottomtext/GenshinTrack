@@ -19,6 +19,7 @@ tar -C "$APP_DIR" \
     --exclude='*.pyc' \
     --exclude='genshin_tracker.db*' \
     --exclude='roi_config.json' \
+    --exclude='debug_domain' \
     --exclude='dist' \
     --exclude='build' \
     --exclude='.git' \

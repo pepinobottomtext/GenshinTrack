@@ -27,6 +27,9 @@
       <button type="button" id="btn-sync-catalog" class="btn btn-outline" onclick="syncCatalogFromUI()" title="Sincronizza online nuovi Personaggi, Armi 5★ e Materiali da Project Amber / Yatta">
         🔄 Aggiorna DB
       </button>
+      <button type="button" id="btn-bag-scanner" class="btn btn-outline" onclick="openBagScannerModal()" title="Leggi automaticamente l'inventario dallo Zaino ('B') di Genshin Impact per allineare tutti i materiali">
+        🎒 Scanner Zaino
+      </button>
       <select id="hud-mode-select" class="input-select" onchange="updateHudConfigFromUI()" title="Visibilità Overlay In-Game">
         <option value="always">👁 HUD: Sempre Visibile</option>
         <option value="autohide">👁 HUD: Auto-Hide</option>
@@ -507,6 +510,127 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7.2.7"></script>
+  <!-- MODAL 4: SCANNER AUTOMATICO ZAINO / INVENTARIO ('B') -->
+  <div id="bag-scanner-modal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width: 780px;">
+      <div class="modal-header">
+        <h3>🎒 Scanner Automatico Zaino &amp; Allineamento Inventario</h3>
+        <button class="btn-close" onclick="closeBagScannerModal()">✕</button>
+      </div>
+      <div class="modal-body" style="display: flex; flex-direction: column; gap: 16px;">
+        <p class="muted" style="margin: 0;">
+          Allinea automaticamente il database con le quantità reali del tuo <strong>Zaino (<code>B</code>)</strong> in Genshin Impact (perfetto dopo sessioni di quest o esplorazione senza tracker aperto).
+        </p>
+
+        <!-- METODO 1: AUTO-CLICK ZAINO (CONTROLLO AUTOMATICO DEL MOUSE) -->
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:10px;">
+            <div style="flex:1; min-width:260px;">
+              <div style="font-weight: 700; color: var(--gold); margin-bottom: 4px;">
+                🤖 1. Auto-Click Zaino (Controllo Automatico Mouse — Precisione 100%)
+              </div>
+              <div class="muted" style="font-size: 0.85rem;">
+                Apri lo Zaino (<code>B</code>) in Genshin Impact: dopo il conto alla rovescia di <strong>2.5 secondi</strong>, il programma <strong>prende il controllo del mouse e clicca autonomamente su ogni card</strong>, leggendo il Nome esatto a destra + la Quantità sotto l'icona e allineando DB e HUD in diretta!
+              </div>
+            </div>
+            <button type="button" id="btn-toggle-bag-live" class="btn btn-outline btn-sm" onclick="toggleBagLiveScanner()" title="Modalità passiva: ascolta i tuoi click manuali nello Zaino">
+              ▶ Ascolto Click Manuali
+            </button>
+          </div>
+
+          <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <select id="bag-autoclick-scope" class="input-select" style="min-width:235px;">
+              <option value="tracked">🎯 Solo Rarità dei Materiali Attivi (Veloce)</option>
+              <option value="all">🌐 Clicca Tutte le Card Visibili</option>
+            </select>
+            <select id="bag-autoclick-pages" class="input-select" style="width:185px;">
+              <option value="1">📄 1 Pagina (Attuale)</option>
+              <option value="2">📄 2 Pagine (Auto-Scroll)</option>
+              <option value="4">📄 4 Pagine (Auto-Scroll)</option>
+              <option value="8">📄 8 Pagine (Auto-Scroll)</option>
+            </select>
+            <button type="button" id="btn-start-bag-autoclick" class="btn btn-gold" onclick="startBagAutoClickFromUI()">
+              🤖 Avvia Auto-Click Zaino (dopo 2.5s)
+            </button>
+            <button type="button" id="btn-stop-bag-autoclick" class="btn btn-outline" style="display:none; border-color:#ff7b7b; color:#ff7b7b;" onclick="stopBagAutoClickFromUI()">
+              ⏹ Ferma Subito
+            </button>
+          </div>
+
+          <div class="muted" style="margin-top:8px; font-size:0.78rem;">
+            🛡️ <strong>Failsafe attivo:</strong> ti basta muovere il mouse con la mano in qualsiasi momento per interrompere all'istante l'Auto-Click.
+          </div>
+          <div id="bag-autoclick-status" style="margin-top:8px; font-size:0.86rem; display:none; color:#7cd992; font-weight:600;"></div>
+          <div id="bag-live-status" class="muted" style="margin-top:6px; font-size:0.84rem; display:none; color:#7cd992;">
+            ● Ascolto Click Manuali ATTIVO: clicca sui materiali nello Zaino (B) per sincronizzarli!
+          </div>
+        </div>
+
+        <!-- METODO 2: SCANSIONE ISTANTANEA INTERA GRIGLIA ZAINO -->
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
+          <div style="font-weight: 700; color: var(--gold); margin-bottom: 6px;">
+            📸 2. Scansione Pagina Griglia Zaino (1-Click Multi-Card)
+          </div>
+          <div class="muted" style="font-size: 0.85rem; margin-bottom: 10px;">
+            Cattura tutte le card visibili nella schermata aperta dello Zaino (<code>B</code>), riconosce le icone e legge i numeri sotto ogni materiale.
+          </div>
+          <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <select id="bag-scan-scope" class="input-select" style="min-width:230px;">
+              <option value="tracked">🎯 Solo Materiali PG/Armi Attivi (Consigliato)</option>
+              <option value="all">🌐 Tutti i 483 Materiali del Catalogo</option>
+            </select>
+            <button type="button" id="btn-scan-bag-page" class="btn btn-gold" onclick="scanBagScreenFromUI(false)">
+              📸 Scansiona Schermata Zaino (dopo 2s)
+            </button>
+            <button type="button" class="btn btn-outline" onclick="scanBagScreenFromUI(true)" title="Scansiona tra 2 secondi e applica subito tutte le quantità lette al DB">
+              ⚡ Scansiona &amp; Applica Subito
+            </button>
+          </div>
+
+          <div id="bag-scan-results-box" style="margin-top:12px; display:none;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <span id="bag-scan-summary" style="font-weight:600; font-size:0.9rem;"></span>
+              <button type="button" class="btn btn-gold btn-sm" onclick="applyScannedBagItems()">
+                ✓ Applica tutti al Database
+              </button>
+            </div>
+            <div id="bag-scan-items-list" style="max-height:220px; overflow-y:auto; display:grid; grid-template-columns:1fr 1fr; gap:8px;"></div>
+          </div>
+        </div>
+
+        <!-- METODO 3: IMPORTA DA UID (ENKA.NETWORK) & BACKUP JSON GOOD -->
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
+          <div style="font-weight: 700; color: var(--gold); margin-bottom: 6px;">
+            🆔 3. Sincronizza Vetrina PG da UID (Enka.Network) &amp; Backup GOOD (.JSON)
+          </div>
+          <div class="muted" style="font-size: 0.82rem; margin-bottom: 10px;">
+            Nota: i server di Genshin espongono tramite UID solo i <strong>Personaggi in Vetrina</strong> (livello/ascensione attuale), mentre per i <strong>Materiali dello Zaino</strong> usa i punti 1 o 2 qui sopra (che aggiornano già il DB direttamente in-app senza bisogno di file esterni!).
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom: 10px;">
+            <input type="text" id="enka-uid-input" class="input-text" style="width:160px;" placeholder="UID (es. 704430113)" value="704430113" />
+            <button type="button" id="btn-sync-uid" class="btn btn-gold" onclick="syncFromEnkaUid()">
+              🔍 Importa Vetrina da UID
+            </button>
+            <span id="enka-uid-status" class="muted" style="font-size:0.84rem;"></span>
+          </div>
+          <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <input type="file" id="bag-json-file-input" accept=".json,application/json" style="display:none;" onchange="handleBagJsonImport(event)" />
+            <button type="button" class="btn btn-outline" onclick="document.getElementById('bag-json-file-input').click()">
+              📥 Importa File GOOD (.JSON)
+            </button>
+            <button type="button" class="btn btn-outline" onclick="exportBagJsonFromUI()">
+              📤 Esporta GOOD (.JSON)
+            </button>
+            <span id="bag-json-status" class="muted" style="font-size:0.85rem;"></span>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-gold" onclick="closeBagScannerModal()">Chiudi</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=7.3.0"></script>
 </body>
 </html>

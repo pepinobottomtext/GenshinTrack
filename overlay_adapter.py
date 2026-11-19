@@ -84,6 +84,8 @@ class CrossPlatformHudWindow:
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#0d111a")
 
+        self._img_pil_cache: Dict[str, Any] = {}
+
         try:
             self.root.attributes("-alpha", 0.88)
         except Exception:
@@ -155,18 +157,32 @@ class CrossPlatformHudWindow:
         key = f"{icon_id}_{target_px}"
         if key in self._img_cache:
             return self._img_cache[key]
-        icon_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "static", "icons", f"{icon_id}.png"
-        )
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        icon_path = os.path.join(base_dir, "static", "icons", f"{icon_id}.png")
+        if not os.path.exists(icon_path):
+            data_dir = os.environ.get("GENSHINTRACK_DATA_DIR")
+            if data_dir:
+                alt = os.path.join(data_dir, "icons", f"{icon_id}.png")
+                if os.path.exists(alt):
+                    icon_path = alt
         if os.path.exists(icon_path):
             try:
-                img = self.tk.PhotoImage(file=icon_path)
-                factor = max(1, img.width() // max(18, target_px))
-                img = img.subsample(factor, factor)
-                self._img_cache[key] = img
-                return img
+                from PIL import Image, ImageTk
+
+                pil_img = Image.open(icon_path).convert("RGBA")
+                pil_img = pil_img.resize((target_px, target_px), Image.Resampling.LANCZOS)
+                tk_img = ImageTk.PhotoImage(pil_img)
+                self._img_cache[key] = tk_img
+                return tk_img
             except Exception:
-                return None
+                try:
+                    img = self.tk.PhotoImage(file=icon_path)
+                    factor = max(1, img.width() // max(18, target_px))
+                    img = img.subsample(factor, factor)
+                    self._img_cache[key] = img
+                    return img
+                except Exception:
+                    return None
         return None
 
     def _trigger_autohide_wakeup(self) -> None:

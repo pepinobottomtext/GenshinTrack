@@ -465,6 +465,14 @@ function connectWebSocket() {
   ws.onmessage = async (event) => {
     const data = JSON.parse(event.data);
     captureRunning = Boolean(data.capture_running);
+    if (typeof data.bag_live_running === "boolean") {
+      bagLiveRunning = data.bag_live_running;
+      updateBagLiveUI();
+    }
+    if (typeof data.bag_auto_click_running === "boolean") {
+      bagAutoClickRunning = data.bag_auto_click_running;
+      updateBagLiveUI();
+    }
     if (Array.isArray(data.aggregated_materials)) {
       aggregatedMaterials = data.aggregated_materials;
     }
@@ -572,15 +580,329 @@ function showToast(lootEvent) {
   const el = document.getElementById("live-toast");
   const icon = getIconUrl(lootEvent);
   const name = formatMaterialName(lootEvent);
+  const label = lootEvent.bag_sync
+    ? `🎒 Zaino Sync: ${name} → <strong>${lootEvent.amount}</strong>`
+    : `▲ +${lootEvent.amount} ${name}`;
   el.innerHTML = `
     <div style="display:flex; align-items:center; gap:10px;">
       <img src="${icon}" class="mat-icon-sm" alt="" onerror="this.src='${FALLBACK_ICON}'" />
-      <span>▲ +${lootEvent.amount} ${name}</span>
+      <span>${label}</span>
     </div>
   `;
   el.classList.remove("hidden");
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.add("hidden"), 4000);
+}
+
+/* =========================================================================
+   SCANNER AUTOMATICO ZAINO / INVENTARIO ('B') — 3 MODALITÀ COMBINATE
+   ========================================================================= */
+
+let bagLiveRunning = false;
+let bagAutoClickRunning = false;
+let lastScannedBagItems = [];
+
+function updateBagLiveUI() {
+  const btn = document.getElementById("btn-toggle-bag-live");
+  const status = document.getElementById("bag-live-status");
+  const topBtn = document.getElementById("btn-bag-scanner");
+  const startAutoBtn = document.getElementById("btn-start-bag-autoclick");
+  const stopAutoBtn = document.getElementById("btn-stop-bag-autoclick");
+
+  if (btn) {
+    btn.textContent = bagLiveRunning ? "⏹ Ferma Ascolto" : "▶ Ascolto Click Manuali";
+    btn.className = bagLiveRunning ? "btn btn-gold btn-sm" : "btn btn-outline btn-sm";
+  }
+  if (status) {
+    status.style.display = bagLiveRunning ? "block" : "none";
+  }
+  if (startAutoBtn) {
+    startAutoBtn.disabled = bagAutoClickRunning;
+    if (bagAutoClickRunning) {
+      startAutoBtn.textContent = "🤖 Auto-Click in corso...";
+    } else if (!startAutoBtn.textContent.startsWith("⏳")) {
+      startAutoBtn.textContent = "🤖 Avvia Auto-Click Zaino (dopo 2.5s)";
+    }
+  }
+  if (stopAutoBtn) {
+    stopAutoBtn.style.display = bagAutoClickRunning ? "inline-flex" : "none";
+  }
+  if (topBtn) {
+    topBtn.textContent =
+      bagAutoClickRunning || bagLiveRunning ? "🎒 Scanner Zaino (ATTIVO)" : "🎒 Scanner Zaino";
+  }
+}
+
+function openBagScannerModal() {
+  updateBagLiveUI();
+  const modal = document.getElementById("bag-scanner-modal");
+  if (modal) modal.classList.remove("hidden");
+}
+
+function closeBagScannerModal() {
+  const modal = document.getElementById("bag-scanner-modal");
+  if (modal) modal.classList.add("hidden");
+}
+
+async function toggleBagLiveScanner() {
+  const next = !bagLiveRunning;
+  const res = await fetch(`/api/inventory/scanner/live?enabled=${next}`, { method: "POST" });
+  if (res.ok) {
+    const data = await res.json();
+    bagLiveRunning = Boolean(data.bag_live_running);
+    updateBagLiveUI();
+  }
+}
+
+async function startBagAutoClickFromUI() {
+  const startBtn = document.getElementById("btn-start-bag-autoclick");
+  const stopBtn = document.getElementById("btn-stop-bag-autoclick");
+  const statusEl = document.getElementById("bag-autoclick-status");
+  const scopeSel = document.getElementById("bag-autoclick-scope");
+  const pagesSel = document.getElementById("bag-autoclick-pages");
+  const scope = scopeSel ? scopeSel.value : "tracked";
+  const maxPages = pagesSel ? parseInt(pagesSel.value || "1", 10) : 1;
+
+  if (statusEl) {
+    statusEl.style.display = "block";
+    statusEl.style.color = "#f4c96b";
+  }
+
+  // Conto alla rovescia di 2.5s per lasciare il mouse fermo con Genshin aperto sullo Zaino ('B')
+  const steps = ["2.5s", "1.5s", "0.5s"];
+  for (const label of steps) {
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.textContent = `⏳ Lascia il mouse (${label})...`;
+    }
+    if (statusEl) {
+      statusEl.textContent = `⏳ Avvio tra ${label}: tieni aperto lo Zaino (B) su Genshin Impact e non muovere il mouse...`;
+    }
+    await new Promise((r) => setTimeout(r, 830));
+  }
+
+  bagAutoClickRunning = true;
+  updateBagLiveUI();
+  if (stopBtn) stopBtn.style.display = "inline-flex";
+  if (statusEl) {
+    statusEl.style.color = "#7cd992";
+    statusEl.textContent =
+      "🤖 Auto-Click ATTIVO: sto cliccando sulle card dello Zaino e sincronizzando il DB in diretta (muovi il mouse per fermare)...";
+  }
+
+  try {
+    const res = await fetch(
+      `/api/inventory/scanner/auto-click?scope=${encodeURIComponent(scope)}&max_pages=${maxPages}`,
+      { method: "POST" }
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    const syncedCount = data.synced_count || 0;
+    const clickedCount = data.clicked_cards || 0;
+    const aborted = data.status === "aborted_by_mouse";
+
+    if (statusEl) {
+      statusEl.style.display = "block";
+      statusEl.style.color = aborted ? "#f4c96b" : "#7cd992";
+      statusEl.textContent = aborted
+        ? `⏹ Auto-Click interrotto dal movimento manuale del mouse: ${syncedCount} materiali sincronizzati (${clickedCount} card cliccate).`
+        : `✓ Auto-Click completato! ${syncedCount} materiali allineati nel Database su ${clickedCount} card cliccate.`;
+    }
+
+    if (Array.isArray(data.items) && data.items.length > 0) {
+      lastScannedBagItems = data.items;
+      const box = document.getElementById("bag-scan-results-box");
+      const summary = document.getElementById("bag-scan-summary");
+      const list = document.getElementById("bag-scan-items-list");
+      if (box) box.style.display = "block";
+      if (summary) {
+        summary.textContent = `✓ ${data.items.length} materiali cliccati e sincronizzati direttamente nel DB:`;
+      }
+      if (list) {
+        list.innerHTML = data.items
+          .map((it, idx) => {
+            const diff = it.new_qty - it.old_qty;
+            const diffStr = diff > 0 ? `+${diff}` : `${diff}`;
+            const diffCol = diff === 0 ? "var(--muted)" : diff > 0 ? "#7cd992" : "#f4c96b";
+            return `
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:8px; padding:6px 10px;">
+                <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                  <img src="${it.icon_url}" style="width:32px; height:32px; border-radius:6px;" onerror="this.src='${FALLBACK_ICON}'" />
+                  <div style="min-width:0;">
+                    <div style="font-size:0.84rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${formatMaterialName(it)}</div>
+                    <div style="font-size:0.76rem; color:var(--muted);">DB: ${it.old_qty} → <strong style="color:#fff;">${it.new_qty}</strong> <span style="color:${diffCol};">(${diffStr})</span></div>
+                  </div>
+                </div>
+                <input type="number" class="input-text" style="width:68px; padding:4px 6px;" value="${it.new_qty}" min="0" onchange="lastScannedBagItems[${idx}].new_qty = parseInt(this.value || '0', 10)" />
+              </div>
+            `;
+          })
+          .join("");
+      }
+    }
+  } finally {
+    bagAutoClickRunning = false;
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.textContent = "🤖 Avvia Auto-Click Zaino (dopo 2.5s)";
+    }
+    updateBagLiveUI();
+  }
+}
+
+async function stopBagAutoClickFromUI() {
+  await fetch("/api/inventory/scanner/auto-click/stop", { method: "POST" });
+}
+
+async function scanBagScreenFromUI(autoApply = false) {
+  const btn = document.getElementById("btn-scan-bag-page");
+  const scopeSel = document.getElementById("bag-scan-scope");
+  const scope = scopeSel ? scopeSel.value : "tracked";
+  const prevTxt = btn ? btn.textContent : "📸 Scansiona Schermata Zaino (dopo 2s)";
+
+  // Dà 2 secondi all'utente per portare in primo piano la finestra di Genshin Impact con lo Zaino ('B') aperto
+  for (let s = 2; s >= 1; s--) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = `⏳ Passa a Genshin (${s}s)...`;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (btn) btn.textContent = "🔍 Analisi Griglia in corso...";
+
+  try {
+    const res = await fetch(`/api/inventory/scanner/scan-screen?scope=${scope}&auto_apply=${autoApply}`, {
+      method: "POST",
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    lastScannedBagItems = data.items || [];
+
+    const box = document.getElementById("bag-scan-results-box");
+    const summary = document.getElementById("bag-scan-summary");
+    const list = document.getElementById("bag-scan-items-list");
+    if (box) box.style.display = "block";
+    if (summary) {
+      summary.textContent = autoApply
+        ? `✓ ${lastScannedBagItems.length} materiali rilevati e applicati al DB (${data.cards_found} card viste a schermo)`
+        : `Trovati ${lastScannedBagItems.length} materiali su ${data.cards_found} card nella griglia:`;
+    }
+    if (list) {
+      if (lastScannedBagItems.length === 0) {
+        list.innerHTML = `<div class="muted" style="grid-column: 1 / -1;">Nessuna card riconosciuta. Assicurati che lo Zaino ('B') di Genshin sia visibile sul monitor di gioco.</div>`;
+      } else {
+        list.innerHTML = lastScannedBagItems
+          .map((it, idx) => {
+            const diff = it.new_qty - it.old_qty;
+            const diffStr = diff > 0 ? `+${diff}` : `${diff}`;
+            const diffCol = diff === 0 ? "var(--muted)" : diff > 0 ? "#7cd992" : "#f4c96b";
+            return `
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:8px; padding:6px 10px;">
+                <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                  <img src="${it.icon_url}" style="width:32px; height:32px; border-radius:6px;" onerror="this.src='${FALLBACK_ICON}'" />
+                  <div style="min-width:0;">
+                    <div style="font-size:0.84rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${formatMaterialName(it)}</div>
+                    <div style="font-size:0.76rem; color:var(--muted);">DB: ${it.old_qty} → <strong style="color:#fff;">${it.new_qty}</strong> <span style="color:${diffCol};">(${diffStr})</span></div>
+                  </div>
+                </div>
+                <input type="number" class="input-text" style="width:68px; padding:4px 6px;" value="${it.new_qty}" min="0" onchange="lastScannedBagItems[${idx}].new_qty = parseInt(this.value || '0', 10)" />
+              </div>
+            `;
+          })
+          .join("");
+      }
+    }
+    if (autoApply) {
+      await fetchInitialData();
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+    }
+  }
+}
+
+async function applyScannedBagItems() {
+  if (!lastScannedBagItems.length) return;
+  const updates = lastScannedBagItems.map((it) => ({
+    material_id: it.material_id,
+    quantity: Math.max(0, parseInt(it.new_qty, 10) || 0),
+  }));
+  const res = await fetch("/api/inventory/batch-sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ updates }),
+  });
+  if (res.ok) {
+    const info = await res.json();
+    const summary = document.getElementById("bag-scan-summary");
+    if (summary) summary.textContent = `✅ Allineati con successo ${info.applied} materiali nel Database!`;
+    await fetchInitialData();
+  }
+}
+
+async function handleBagJsonImport(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  const statusEl = document.getElementById("bag-json-status");
+  try {
+    const text = await file.text();
+    const json = JSON.parse(text);
+    const res = await fetch("/api/inventory/import-json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(json),
+    });
+    if (res.ok) {
+      const info = await res.json();
+      if (statusEl) statusEl.textContent = `✅ Importati e allineati ${info.applied} materiali da ${file.name}!`;
+      await fetchInitialData();
+    }
+  } catch (e) {
+    if (statusEl) statusEl.textContent = `❌ File JSON non valido.`;
+  } finally {
+    event.target.value = "";
+  }
+}
+
+async function exportBagJsonFromUI() {
+  const res = await fetch("/api/inventory/export-json");
+  if (!res.ok) return;
+  const data = await res.json();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `genshintrack_inventory_${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function syncFromEnkaUid() {
+  const inp = document.getElementById("enka-uid-input");
+  const statusEl = document.getElementById("enka-uid-status");
+  const btn = document.getElementById("btn-sync-uid");
+  const uid = inp ? inp.value.trim() : "";
+  if (!uid) return;
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = "⏳ Connessione a Enka.Network...";
+  try {
+    const res = await fetch(`/api/inventory/sync-uid/${encodeURIComponent(uid)}`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) {
+      if (statusEl) statusEl.textContent = `❌ ${data.detail || "Errore UID"}`;
+      return;
+    }
+    if (statusEl) statusEl.textContent = `✅ ${data.message}`;
+    await fetchInitialData();
+  } catch (e) {
+    if (statusEl) statusEl.textContent = "❌ Errore di rete.";
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 /* =========================================================================

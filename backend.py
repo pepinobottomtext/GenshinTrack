@@ -24,11 +24,13 @@ import argparse
 import asyncio
 import json
 import os
+import queue
 import re
 import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Set
 
@@ -707,6 +709,8 @@ class ConnectionManager:
         return {
             "type": msg_type,
             "capture_running": capture_worker.enabled if capture_worker else False,
+            "bag_live_running": capture_worker.bag_live_mode if capture_worker else False,
+            "bag_auto_click_running": capture_worker.bag_auto_click_running if capture_worker else False,
             "active_characters": db.get_characters(only_active=True),
             "aggregated_materials": agg,
             "hud_families": build_grouped_hud_families(agg),
@@ -734,29 +738,48 @@ ws_manager = ConnectionManager()
 
 class ScreenCaptureOCRWorker:
     """
-    Worker OCR ultra-leggero ottimizzato per non causare mai lag in gioco:
-      1. Priorità CPU ridotta (nice +10) e max 2 thread ONNX (CachyOS dà priorità assoluta a Genshin).
+    Worker OCR ultra-leggero ottimizzato per non causare lag in gioco:
+      1. Thread a priorità SCHED_BATCH + nice 15 e un solo thread ONNX (il gioco ha sempre la precedenza).
       2. Segmentazione righe morfologica in OpenCV (0.2 ms) PRIMA dell'OCR.
-      3. Tracking spaziale dei contorni: le righe già riconosciute mentre scorrono o sfumano
-         vengono tracciate in 0.2 ms SENZA richiamare la rete neurale OCR!
-      4. La rete neurale (solo TextRecognizer use_det=False, use_cls=False -> ~9 ms) viene eseguita
-         SOLO sui contorni di righe appena apparse.
+      3. Tracking spaziale delle righe: le righe già riconosciute mentre scorrono vengono seguite
+         SENZA richiamare la rete neurale OCR.
+      4. Cache OCR per impronta (hash) della riga: righe identiche (es. 5x "Fairy Wormwood") vengono
+         riconosciute con un solo passaggio OCR.
+      5. Frame-rate adattivo: ~5 fps a riposo, ~14 fps quando ci sono notifiche a schermo (tracking
+         più preciso quando si spamma F).
+      6. Scrittura DB + broadcast WebSocket/HUD spostati in un thread separato e raggruppati
+         (max 1 aggiornamento HUD ogni 350 ms anche raccogliendo 20 oggetti di fila).
+      7. Scanner del popup centrale delle ricompense di Domini / Boss Settimanali.
     """
+
+    IDLE_SLEEP = 0.18
+    ACTIVE_SLEEP = 0.04
+    DOMAIN_INTERVAL = 0.25
+    BROADCAST_COALESCE = 0.30
 
     def __init__(self, enabled: bool = True, monitor: str = "DP-3") -> None:
         self.enabled = enabled
         self.monitor = monitor
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
-        # Lista di contorni riga attivi a schermo:
-        # [{"y": float, "w": int, "last_seen": float, "matched": bool, "mat_id": str}]
+        # Tracce attive di materiali riconosciuti:
+        # [{"mat_id": str, "y": float, "qty": int, "first_seen": float, "last_seen": float, "matched": bool}]
         self.active_contours: List[Dict[str, Any]] = []
-        self.row_expire_sec = 1.85
-        self.unmatched_expire_sec = 0.65
-        # Timestamps delle raccolte recenti per materiale (per evitare overcount in raffica)
-        self.recent_mat_picks: Dict[str, List[float]] = {}
-        self.burst_window_sec = 1.65
+        self.row_expire_sec = 4.80
+        self.row_max_life_sec = 8.50
+        self._last_any_row_seen: float = 0.0
         self._config_mtime: float = 0.0
+        # Cache visiva basata su maschera d'inchiostro normalizzata: [(ink_bool_flat, width, result_tuple)]
+        self._ink_cache: List[tuple] = []
+        self._loot_queue: "queue.Queue[tuple]" = queue.Queue()
+        self._dispatcher: Optional[threading.Thread] = None
+        self.domain_enabled = os.environ.get("GENSHIN_DOMAIN_SCAN", "1") != "0"
+        self.bag_live_mode: bool = False
+        self.bag_auto_click_running: bool = False
+        self.bag_auto_click_stop = threading.Event()
+        self.bag_cap: Optional[Any] = None
+        self.inventory_scanner: Optional[Any] = None
+        self._ocr_lock = threading.Lock()
         self.refresh_catalog()
 
     def refresh_catalog(self) -> None:
@@ -766,11 +789,14 @@ class ScreenCaptureOCRWorker:
                 for m in db.get_all_materials()
             }
         )
+        self._ink_cache.clear()
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
+        self._dispatcher = threading.Thread(target=self._dispatch_loop, daemon=True, name="Loot-Dispatcher")
+        self._dispatcher.start()
         self.thread = threading.Thread(target=self._run_loop, daemon=True, name="OCR-Capture-Worker")
         self.thread.start()
 
@@ -779,6 +805,51 @@ class ScreenCaptureOCRWorker:
         if self.thread:
             self.thread.join(timeout=1.5)
 
+    # ------------------------------------------------------------------ dispatcher (DB + HUD)
+    def _queue_loot(self, mat_id: str, qty: int, raw_text: str) -> None:
+        self._loot_queue.put((mat_id, qty, raw_text))
+
+    def _dispatch_loot_now(self, mat_id: str, qty: int, raw_text: str) -> Optional[Dict[str, Any]]:
+        icon_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "icons", f"{mat_id}.png")
+        if not os.path.exists(icon_file):
+            threading.Thread(target=ensure_material_local_icon, args=(mat_id,), daemon=True).start()
+        event = db.record_loot(mat_id, amount=qty, raw_ocr=raw_text)
+        if event:
+            print(f"[OCR DROP] +{qty} {event['name_en']} / {event['name_it']} (raw='{raw_text}')")
+        return event
+
+    def _dispatch_loop(self) -> None:
+        """Scrive i drop nel DB subito, ma invia al massimo 1 aggiornamento HUD ogni 350 ms."""
+        try:
+            os.nice(5)
+        except Exception:
+            pass
+        while not self.stop_event.is_set():
+            try:
+                first = self._loot_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            last_event = self._dispatch_loot_now(*first)
+            deadline = time.time() + self.BROADCAST_COALESCE
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                try:
+                    item = self._loot_queue.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                ev = self._dispatch_loot_now(*item)
+                if ev:
+                    last_event = ev
+            if last_event:
+                try:
+                    payload = ws_manager.build_state_payload(msg_type="loot", loot_event=last_event)
+                    ws_manager.broadcast_from_thread(payload)
+                except Exception as e:
+                    print(f"[DISPATCH] Errore broadcast: {e}")
+
+    # ------------------------------------------------------------------ capture
     def _build_capture(self) -> tuple[Any, int]:
         if os.path.exists(CONFIG_PATH):
             self._config_mtime = os.path.getmtime(CONFIG_PATH)
@@ -797,206 +868,630 @@ class ScreenCaptureOCRWorker:
             cap = create_platform_capture(monitor=self.monitor)
         return cap, threshold_val
 
-    def _run_loop(self) -> None:
-        # Abbassa la priorità di scheduling di questo processo rispetto al gioco
+    def _resolve_game_surface(self, loot_cap: Any, saved: Dict[str, Any]) -> Dict[str, int]:
+        """
+        Determina con certezza il monitor di gioco (es. DP-3 2880,0 2560x1440) che contiene la ROI dei drop,
+        evitando che finestre del browser o del tracker su altri monitor ingannino la cattura.
+        """
+        roi_x = saved.get("x")
+        roi_y = saved.get("y")
+        mon_name = saved.get("monitor", self.monitor)
+
         try:
-            os.nice(10)
+            from grim_capture import get_hyprland_monitors
+
+            monitors = get_hyprland_monitors()
+            if monitors:
+                if isinstance(roi_x, int) and isinstance(roi_y, int):
+                    for m in monitors:
+                        scale = float(m.get("scale") or 1.0)
+                        mx, my = int(m["x"]), int(m["y"])
+                        mw = int(round(m["width"] / scale))
+                        mh = int(round(m["height"] / scale))
+                        if mx <= roi_x < mx + mw and my <= roi_y < my + mh:
+                            return {"x": mx, "y": my, "width": mw, "height": mh}
+                for m in monitors:
+                    if m.get("name") == mon_name:
+                        scale = float(m.get("scale") or 1.0)
+                        return {
+                            "x": int(m["x"]),
+                            "y": int(m["y"]),
+                            "width": int(round(m["width"] / scale)),
+                            "height": int(round(m["height"] / scale)),
+                        }
+        except Exception:
+            pass
+
+        surface = getattr(loot_cap, "surface", None)
+        if isinstance(surface, dict) and surface.get("width", 0) >= 1920:
+            if not isinstance(roi_x, int) or (surface["x"] <= roi_x < surface["x"] + surface["width"]):
+                return surface
+
+        if (isinstance(roi_x, int) and roi_x >= 2880) or mon_name == "DP-3":
+            return {"x": 2880, "y": 0, "width": 2560, "height": 1440}
+
+        from capture_adapter import get_primary_screen_geometry
+
+        return get_primary_screen_geometry()
+
+    def _build_domain_capture(self, loot_cap: Any) -> Optional[Any]:
+        """Area centrale dello schermo dove compare il popup delle ricompense di Domini / Boss."""
+        saved = load_saved_roi()
+        dr = saved.get("domain_roi")
+        try:
+            if isinstance(dr, dict) and all(k in dr for k in ("x", "y", "width", "height")):
+                return create_platform_capture(
+                    x=dr["x"], y=dr["y"], width=dr["width"], height=dr["height"],
+                    monitor=saved.get("monitor", self.monitor), relative_to_monitor=False,
+                )
+            surface = self._resolve_game_surface(loot_cap, saved)
+            sx, sy, sw, sh = surface["x"], surface["y"], surface["width"], surface["height"]
+            return create_platform_capture(
+                x=sx + int(sw * 0.10), y=sy + int(sh * 0.14),
+                width=int(sw * 0.80), height=int(sh * 0.72),
+                monitor=saved.get("monitor", self.monitor), relative_to_monitor=False,
+            )
+        except Exception as e:
+            print(f"[DOMAIN SCAN] Impossibile creare la cattura centrale: {e}")
+            return None
+
+    def _domain_candidates(self) -> List[Dict[str, Any]]:
+        return [
+            m for m in db.get_all_materials()
+            if m.get("category") in ("talent", "boss", "weapon_material")
+        ]
+
+    def _build_full_screen_capture(self, loot_cap: Any) -> Optional[Any]:
+        """Cattura l'intero monitor di gioco (es. 2560x1440 su DP-3) per lo Scanner Zaino ('B')."""
+        saved = load_saved_roi()
+        try:
+            surface = self._resolve_game_surface(loot_cap, saved)
+            return create_platform_capture(
+                x=surface["x"],
+                y=surface["y"],
+                width=surface["width"],
+                height=surface["height"],
+                monitor=saved.get("monitor", self.monitor),
+                relative_to_monitor=False,
+            )
+        except Exception as e:
+            print(f"[BAG SCAN] Impossibile creare la cattura schermo intero: {e}")
+            return None
+
+    def _build_bag_header_capture(self, bag_cap: Any) -> Optional[Any]:
+        """Cattura solo il box del titolo in alto a destra dello Zaino ('B') per lettura ultra-rapida (~1.5ms)."""
+        if not bag_cap:
+            return None
+        try:
+            saved = load_saved_roi()
+            sx = int(getattr(bag_cap, "x", 0))
+            sy = int(getattr(bag_cap, "y", 0))
+            sw = int(getattr(bag_cap, "width", 2560))
+            sh = int(getattr(bag_cap, "height", 1440))
+            return create_platform_capture(
+                x=sx + int(sw * 0.67),
+                y=sy + int(sh * 0.08),
+                width=int(sw * 0.29),
+                height=int(sh * 0.14),
+                monitor=saved.get("monitor", self.monitor),
+                relative_to_monitor=False,
+            )
+        except Exception:
+            return None
+
+    def run_bag_auto_click(self, scope: str = "tracked", max_pages: int = 1) -> Dict[str, Any]:
+        """
+        Prende il controllo del mouse e clicca autonomamente su ogni card dello Zaino ('B'),
+        leggendo il nome esatto dal pannello destro e la quantità sotto la card e sincronizzando DB + HUD.
+        """
+        self.bag_cap = self._build_full_screen_capture(self.bag_cap) or self.bag_cap
+        if not self.inventory_scanner or not self.bag_cap:
+            return {"status": "error", "clicked_cards": 0, "synced_count": 0, "synced_items": {}}
+        if self.bag_auto_click_running:
+            return {"status": "already_running", "clicked_cards": 0, "synced_count": 0, "synced_items": {}}
+
+        allowed_ids: Optional[List[str]] = None
+        if scope == "tracked":
+            agg = db.get_aggregated_active_materials()
+            tracked_set: Set[str] = set()
+            for m in agg:
+                mid = m["material_id"]
+                tracked_set.add(mid)
+                f_info = MAT_FAMILY_LOOKUP.get(mid)
+                if f_info:
+                    tracked_set.update(f_info.get("all_tier_ids", []))
+            if tracked_set:
+                allowed_ids = list(tracked_set)
+
+        self.bag_auto_click_stop.clear()
+        self.bag_auto_click_running = True
+        ws_manager.broadcast_from_thread(ws_manager.build_state_payload(msg_type="update"))
+
+        header_cap = self._build_bag_header_capture(self.bag_cap)
+        detailed_items: List[Dict[str, Any]] = []
+        mat_lookup = {m["id"]: m for m in db.get_all_materials()}
+
+        def _on_item_synced(mat_id: str, qty: int, matched_alias: str) -> None:
+            old_m = mat_lookup.get(mat_id)
+            old_q = int(old_m.get("inventory_qty") or 0) if old_m else 0
+            updated = db.set_inventory_qty(mat_id, int(qty), sync_goals=True)
+            if updated:
+                if old_m is not None:
+                    old_m["inventory_qty"] = int(qty)
+                detailed_items.append(
+                    {
+                        "material_id": mat_id,
+                        "name_en": updated["name_en"],
+                        "name_it": updated["name_it"],
+                        "rarity": updated["rarity"],
+                        "icon_url": updated["icon_url"],
+                        "old_qty": old_q,
+                        "new_qty": int(qty),
+                    }
+                )
+                print(
+                    f"[AUTO-CLICK ZAINO] {updated['name_en']} / {updated['name_it']} -> {qty} (era {old_q})"
+                )
+                payload = ws_manager.build_state_payload(
+                    msg_type="loot",
+                    loot_event={
+                        "material_id": mat_id,
+                        "name_en": updated["name_en"],
+                        "name_it": updated["name_it"],
+                        "amount": int(qty),
+                        "inventory_qty": int(qty),
+                        "icon_url": updated["icon_url"],
+                        "bag_sync": True,
+                    },
+                )
+                ws_manager.broadcast_from_thread(payload)
+
+        try:
+            with self._ocr_lock:
+                res = self.inventory_scanner.run_auto_click_scan(
+                    bag_cap=self.bag_cap,
+                    header_cap=header_cap,
+                    stop_event=self.bag_auto_click_stop,
+                    scope=scope,
+                    allowed_mat_ids=allowed_ids,
+                    max_pages=max_pages,
+                    on_item_synced=_on_item_synced,
+                )
+            res["items"] = detailed_items
+            return res
+        finally:
+            self.bag_auto_click_running = False
+            ws_manager.broadcast_from_thread(ws_manager.build_state_payload(msg_type="update"))
+
+    def scan_bag_grid_now(self, scope: str = "tracked", auto_apply: bool = False) -> Dict[str, Any]:
+        """Esegue una scansione 1-Click dell'intera griglia dello Zaino attualmente aperta a schermo."""
+        self.bag_cap = self._build_full_screen_capture(self.bag_cap) or self.bag_cap
+        if not self.inventory_scanner or not self.bag_cap:
+            return {"cards_found": 0, "items": [], "applied": 0}
+        allowed_ids: Optional[List[str]] = None
+        if scope == "tracked":
+            agg = db.get_aggregated_active_materials()
+            # Include anche tutti i tier delle famiglie dei materiali tracciati (per l'alchimia 3->1!)
+            tracked_set: Set[str] = set()
+            for m in agg:
+                mid = m["material_id"]
+                tracked_set.add(mid)
+                f_info = MAT_FAMILY_LOOKUP.get(mid)
+                if f_info:
+                    tracked_set.update(f_info.get("all_tier_ids", []))
+            if tracked_set:
+                allowed_ids = list(tracked_set)
+
+        frame = self.bag_cap.capture_roi()
+        with self._ocr_lock:
+            res = self.inventory_scanner.scan_full_grid(frame, allowed_mat_ids=allowed_ids)
+
+        applied_count = 0
+        if auto_apply and res.get("items"):
+            for item in res["items"]:
+                db.set_inventory_qty(item["material_id"], int(item["new_qty"]), sync_goals=True)
+                applied_count += 1
+        res["applied"] = applied_count
+        return res
+
+    # ------------------------------------------------------------------ OCR helpers
+    @staticmethod
+    def _extract_ink_mask(crop: np.ndarray) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """
+        Ritaglia strettamente i pixel bianchi del testo e restituisce:
+          - full_mask (80x16 = 1280 bit) dell'intera riga
+          - digit_mask (20x20 = 400 bit) della sola cifra finale a destra
+        Così 'Ethereal Glimmershard × 2' e 'Ethereal Glimmershard × 3' (identici al 98% sul testo
+        ma diversi sulla cifra finale!) non collidono MAI in cache!
+        """
+        ys, xs = np.nonzero(crop)
+        if len(ys) < 16:
+            return None
+        tight = crop[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+        th, tw = tight.shape[:2]
+        if th < 6 or tw < 16:
+            return None
+        small = cv2.resize(tight, (80, 16), interpolation=cv2.INTER_AREA)
+        digit_w = max(8, min(tw, int(th * 1.15)))
+        digit_crop = tight[:, tw - digit_w :]
+        digit_small = cv2.resize(digit_crop, (20, 20), interpolation=cv2.INTER_AREA)
+        return (small > 88).ravel(), (digit_small > 88).ravel()
+
+    def _recognize_row(self, ocr_engine: Any, crop: np.ndarray, h: int, w: int) -> Optional[tuple]:
+        masks = self._extract_ink_mask(crop)
+        if masks is not None:
+            full_mask, digit_mask = masks
+            for idx, (c_full, c_digit, c_w, c_res) in enumerate(self._ink_cache):
+                if abs(c_w - w) <= 12:
+                    if (
+                        int(np.count_nonzero(digit_mask == c_digit)) >= 376
+                        and int(np.count_nonzero(full_mask == c_full)) >= 1210
+                    ):
+                        if idx > 0:
+                            entry = self._ink_cache.pop(idx)
+                            self._ink_cache.insert(0, entry)
+                        return c_res
+
+        # crop è già una singola riga orizzontale segmentata: use_det=False legge sempre
+        # Nome + Quantità insieme in ~8ms senza mai separare la cifra finale in un box a parte!
+        ocr_res, _ = ocr_engine(crop, use_det=False, use_cls=False)
+        raw_lines = [r[0] for r in (ocr_res or []) if r and len(r) >= 1]
+        result = None
+        for raw_text in raw_lines:
+            m = self.matcher.match_line(raw_text)
+            if m:
+                has_digit = bool(re.search(r"\d\s*[^A-Za-z0-9]*$", raw_text.strip()))
+                result = (m[0], m[1], m[2], m[3], raw_text, has_digit)
+                break
+        if result and masks is not None:
+            self._ink_cache.insert(0, (masks[0], masks[1], w, result))
+            if len(self._ink_cache) > 48:
+                self._ink_cache.pop()
+        return result
+
+    # ------------------------------------------------------------------ per-material row tracking
+    def _update_material_tracks(
+        self,
+        mat_id: str,
+        rows: List[tuple[float, int, str, bool]],
+        now: float,
+    ) -> None:
+        """
+        Traccia le righe visibili di uno specifico materiale `mat_id` ordinate dall'alto verso il basso:
+          - Le righe già presenti possono solo restare alla stessa quota Y o scorrere verso l'alto.
+          - Se una riga aveva già una cifra esplicita letta (es. '× 2') e ne compare una con cifra
+            esplicita diversa (es. '× 3' o '× 5') dopo >0.25s, sono due drop distinti!
+          - Se una riga inizialmente senza cifra (tagliata in ingresso) mostra la cifra entro 0.8s,
+            accredita solo la differenza (`+corr`).
+        """
+        rows_sorted = sorted(rows, key=lambda r: r[0])
+        merged_rows: List[tuple[float, int, str, bool]] = []
+        for ry, rqty, rraw, rdig in rows_sorted:
+            if merged_rows and abs(ry - merged_rows[-1][0]) < 28.0:
+                py, pqty, praw, pdig = merged_rows[-1]
+                if rqty > pqty or (rdig and not pdig):
+                    merged_rows[-1] = ((py + ry) * 0.5, rqty, rraw, rdig or pdig)
+            else:
+                merged_rows.append((ry, rqty, rraw, rdig))
+
+        mat_tracks = [tr for tr in self.active_contours if tr.get("mat_id") == mat_id]
+        mat_tracks.sort(key=lambda tr: tr["y"])
+
+        best_pairs: List[tuple[int, int]] = []
+        best_score = -1e9
+
+        candidate_shifts = {0.0}
+        for tr in mat_tracks:
+            for ry, _, _, _ in merged_rows:
+                d = tr["y"] - ry
+                if -24.0 <= d <= 275.0:
+                    candidate_shifts.add(round(d / 4.0) * 4.0)
+
+        for d in candidate_shifts:
+            pairs: List[tuple[int, int]] = []
+            used_t: Set[int] = set()
+            err_sum = 0.0
+            for r_idx, (ry, rqty, _, rdig) in enumerate(merged_rows):
+                best_t = None
+                best_err = 26.0
+                for t_idx, tr in enumerate(mat_tracks):
+                    if t_idx in used_t:
+                        continue
+                    # Se la traccia aveva già una quantità esplicita stabile (es. × 2 da >0.25s)
+                    # e la nuova riga ha una quantità esplicita diversa (es. × 3 o × 5) ed è a quota diversa,
+                    # non accoppiarle come se fossero la stessa riga!
+                    if (
+                        tr.get("has_digit")
+                        and rdig
+                        and rqty != tr.get("qty")
+                        and (now - tr.get("first_seen", now)) > 0.25
+                        and abs(tr["y"] - ry) > 18.0
+                    ):
+                        continue
+                    raw_shift = tr["y"] - ry
+                    if raw_shift < -24.0 or raw_shift > 275.0:
+                        continue
+                    err = abs(raw_shift - d)
+                    if err < best_err:
+                        best_err = err
+                        best_t = t_idx
+                if best_t is not None:
+                    pairs.append((r_idx, best_t))
+                    used_t.add(best_t)
+                    err_sum += best_err
+
+            score = len(pairs) * 100.0 - err_sum - abs(d) * 0.02
+            if score > best_score:
+                best_score = score
+                best_pairs = pairs
+
+        matched_r_indices = {r_idx for r_idx, _ in best_pairs}
+        for r_idx, t_idx in best_pairs:
+            ry, rqty, rraw, rdig = merged_rows[r_idx]
+            tr = mat_tracks[t_idx]
+            tr["y"] = ry
+            tr["last_seen"] = now
+            if rqty > tr.get("qty", 1) and (
+                not tr.get("has_digit", False) or (now - tr.get("first_seen", now)) <= 0.45
+            ):
+                diff_qty = rqty - int(tr.get("qty", 1))
+                tr["qty"] = rqty
+                tr["has_digit"] = tr.get("has_digit", False) or rdig
+                self._queue_loot(mat_id, diff_qty, f"{rraw} [+{diff_qty} corr y={ry:.0f}]")
+
+        for r_idx, (ry, rqty, rraw, rdig) in enumerate(merged_rows):
+            if r_idx in matched_r_indices:
+                continue
+            self.active_contours.append(
+                {
+                    "mat_id": mat_id,
+                    "y": ry,
+                    "qty": rqty,
+                    "has_digit": rdig,
+                    "first_seen": now,
+                    "last_seen": now,
+                    "matched": True,
+                }
+            )
+            self._queue_loot(mat_id, rqty, f"{rraw} [y={ry:.0f}]")
+
+    # ------------------------------------------------------------------ main loop
+    def _run_loop(self) -> None:
+        # Priorità minima per questo thread: il gioco vince sempre la contesa della CPU
+        try:
+            if hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_BATCH"):
+                os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
+        except Exception:
+            pass
+        try:
+            os.nice(15)
         except Exception:
             pass
 
         cap, threshold_val = self._build_capture()
+        domain_cap = self._build_domain_capture(cap) if self.domain_enabled else None
         ocr_engine = RapidOCR(
-            intra_op_num_threads=2,
+            intra_op_num_threads=1,
             inter_op_num_threads=1,
             use_angle_cls=False,
         )
-        # Warmup iniziale del modello
         dummy = np.zeros((32, 160), dtype=np.uint8)
         ocr_engine(dummy, use_det=False, use_cls=False)
 
-        # Kernel morfologico orizzontale (unisce lettere/parole sulla stessa riga senza mai fondere righe verticali)
-        line_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (24, 1))
+        domain_scanner = None
+        if domain_cap is not None:
+            from domain_scanner import DomainRewardScanner
+
+            domain_scanner = DomainRewardScanner(
+                ocr_engine,
+                self._domain_candidates,
+                name_matcher=lambda txt: (lambda r: r[0] if r else None)(
+                    self.matcher.match_line(txt, require_qty=False)
+                ),
+            )
+            print(f"[DOMAIN SCAN] Attivo su area centrale {domain_cap.geometry}")
+        last_domain_check = 0.0
+
+        from inventory_scanner import InventoryScanner
+
+        self.bag_cap = self._build_full_screen_capture(cap)
+        self.inventory_scanner = InventoryScanner(ocr_engine, self.matcher, db.get_all_materials)
+        last_bag_check = 0.0
+        if self.bag_cap is not None:
+            print(f"[BAG SCAN] Attivo su monitor di gioco {self.bag_cap.geometry}")
+
+        line_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (48, 1))
+        dom_mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "domain_scanner.py")
+        dom_mtime = os.path.getmtime(dom_mod_path) if os.path.exists(dom_mod_path) else 0.0
         print(f"[CAPTURE WORKER] Avviato (Low-CPU Mode) su ROI {cap.geometry} (attivo={self.enabled})")
 
         while not self.stop_event.is_set():
-            if not self.enabled:
+            if self.bag_auto_click_running:
+                # Mentre l'Auto-Click dello Zaino è in esecuzione, sospende l'OCR dei drop per non interferire
+                self.active_contours.clear()
+                time.sleep(0.20)
+                continue
+
+            if not self.enabled and not self.bag_live_mode:
                 time.sleep(0.25)
                 continue
+
+            if os.path.exists(dom_mod_path):
+                cur_dom_mtime = os.path.getmtime(dom_mod_path)
+                if cur_dom_mtime > dom_mtime:
+                    dom_mtime = cur_dom_mtime
+                    try:
+                        import importlib
+                        import domain_scanner as dom_mod
+
+                        importlib.reload(dom_mod)
+                        domain_scanner = dom_mod.DomainRewardScanner(
+                            ocr_engine,
+                            self._domain_candidates,
+                            name_matcher=lambda txt: (lambda r: r[0] if r else None)(
+                                self.matcher.match_line(txt, require_qty=False)
+                            ),
+                        )
+                        print("[DOMAIN SCAN] Hot-reload domain_scanner.py completato.")
+                    except Exception as e:
+                        print(f"[DOMAIN SCAN] Errore hot-reload: {e}")
 
             if os.path.exists(CONFIG_PATH):
                 mtime = os.path.getmtime(CONFIG_PATH)
                 if mtime > self._config_mtime:
+                    old_geom = cap.geometry
                     cap, threshold_val = self._build_capture()
-                    self.active_contours.clear()
-                    self.recent_mat_picks.clear()
-                    print(f"[CAPTURE WORKER] Ricaricata nuova ROI da roi_config.json: {cap.geometry}")
+                    if cap.geometry != old_geom:
+                        self.active_contours.clear()
+                        print(f"[CAPTURE WORKER] Ricaricata nuova ROI da roi_config.json: {cap.geometry}")
+                        if self.domain_enabled:
+                            domain_cap = self._build_domain_capture(cap)
+                        self.bag_cap = self._build_full_screen_capture(cap)
 
-            frame = cap.capture_roi()
-            if frame is None:
+            now = time.time()
+
+            # --- Scanner Live Zaino ('B'): quando attivato dall'utente, legge pannello destro + quantità card
+            bag_screen_open = False
+            if self.bag_live_mode and self.inventory_scanner is not None and self.bag_cap is not None and (now - last_bag_check) >= 0.42:
+                last_bag_check = now
+                try:
+                    bag_frame = self.bag_cap.capture_roi()
+                    with self._ocr_lock:
+                        bag_hit = self.inventory_scanner.scan_selected_item_live(bag_frame)
+                    if bag_hit:
+                        bag_screen_open = True
+                        mid = bag_hit["material_id"]
+                        new_q = int(bag_hit["quantity"])
+                        updated = db.set_inventory_qty(mid, new_q, sync_goals=True)
+                        if updated:
+                            print(
+                                f"[BAG LIVE SYNC] {updated['name_en']} / {updated['name_it']} -> {new_q}"
+                            )
+                            ev = {
+                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "material_id": mid,
+                                "name_en": updated["name_en"],
+                                "name_it": updated["name_it"],
+                                "icon_url": updated.get("icon_url", f"/static/icons/{mid}.png"),
+                                "amount": new_q,
+                                "inventory_qty": new_q,
+                                "raw_ocr": "bag_live_sync",
+                                "bag_sync": True,
+                            }
+                            payload = ws_manager.build_state_payload(msg_type="loot", loot_event=ev)
+                            ws_manager.broadcast_from_thread(payload)
+                except Exception as e:
+                    print(f"[BAG LIVE SCAN] Errore: {e}")
+
+            if not self.enabled or self.bag_auto_click_running or bag_screen_open:
                 time.sleep(0.18)
                 continue
 
+            frame = cap.capture_roi()
+            if frame is None:
+                time.sleep(self.IDLE_SLEEP)
+                continue
+
             now = time.time()
-            # Rimuovi contorni scaduti (1.85s per righe già riconosciute, 0.65s per contorni temporanei)
             self.active_contours = [
                 c
                 for c in self.active_contours
-                if (now - c["last_seen"]) < (self.row_expire_sec if c.get("matched") else self.unmatched_expire_sec)
+                if (now - c["last_seen"]) < self.row_expire_sec
+                and (now - c.get("first_seen", now)) < self.row_max_life_sec
             ]
-            # Pulisci lo storico burst per materiale (> 1.65s)
-            for mid in list(self.recent_mat_picks.keys()):
-                self.recent_mat_picks[mid] = [t for t in self.recent_mat_picks[mid] if (now - t) < self.burst_window_sec]
-                if not self.recent_mat_picks[mid]:
-                    del self.recent_mat_picks[mid]
 
             processed = preprocess_for_ocr(frame, threshold_val=threshold_val)
-            bright_pixels = np.count_nonzero(processed > 0)
-            bright_ratio = bright_pixels / float(processed.size)
-
-            # Se non c'è testo bianco (o c'è una schermata bianca di caricamento), salta in 0.1 ms!
-            if bright_ratio < 0.0015 or bright_ratio > 0.35:
-                time.sleep(0.16)
+            bright_ratio = np.count_nonzero(processed) / float(processed.size)
+            if bright_ratio < 0.0012 or bright_ratio > 0.45:
+                # Controlla il popup centrale dei Domini solo quando non stanno scorrendo righe a sinistra
+                if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= 0.45:
+                    last_domain_check = now
+                    try:
+                        with self._ocr_lock:
+                            dom_items = domain_scanner.process(domain_cap.capture_roi())
+                        for mat_id, qty, score in dom_items:
+                            print(f"[DOMAIN DROP] {mat_id} x{qty} (score={score:.1f})")
+                            self._queue_loot(mat_id, qty, f"domain_popup score={score:.1f}")
+                    except Exception as e:
+                        print(f"[DOMAIN SCAN] Errore: {e}")
+                time.sleep(self.IDLE_SLEEP if not self.active_contours else self.ACTIVE_SLEEP)
                 continue
 
-            # Estrai i bounding box delle righe di testo bianco in 0.2 ms con OpenCV
             dilated = cv2.dilate(processed, line_kernel, iterations=1)
             contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
             raw_boxes: List[tuple[int, int, int, int, float]] = []
             for cnt in contours:
                 x, y, w, h = cv2.boundingRect(cnt)
-                if w >= 12 and 10 <= h <= 68:
+                if w >= 5 and 9 <= h <= 68 and x < 760:
                     raw_boxes.append((x, y, x + w, y + h, y + h / 2.0))
 
-            # Unisci tutti i frammenti (icona 'S', nome materiale, '× 1') che si trovano sulla STESSA riga orizzontale
+            # Unisce i frammenti (icona, nome, '× 1') sulla STESSA riga orizzontale
             raw_boxes.sort(key=lambda b: b[4])
             line_boxes: List[tuple[int, int, int, int, float]] = []
             for rx1, ry1, rx2, ry2, ryc in raw_boxes:
                 if line_boxes and abs(ryc - line_boxes[-1][4]) < 26.0:
                     px, py, pw, ph, _ = line_boxes[-1]
-                    nx1 = min(px, rx1)
-                    ny1 = min(py, ry1)
-                    nx2 = max(px + pw, rx2)
-                    ny2 = max(py + ph, ry2)
+                    nx1, ny1 = min(px, rx1), min(py, ry1)
+                    nx2, ny2 = max(px + pw, rx2), max(py + ph, ry2)
                     nh = ny2 - ny1
                     line_boxes[-1] = (nx1, ny1, nx2 - nx1, nh, ny1 + nh / 2.0)
                 else:
                     line_boxes.append((rx1, ry1, rx2 - rx1, ry2 - ry1, ryc))
 
-            # Filtra solo righe di larghezza/altezza valide per il testo di Genshin
             line_boxes = [b for b in line_boxes if b[2] >= 34 and 10 <= b[3] <= 72]
 
-            # Matching globale a distanza verticale minima (SENZA limite rigido su 'w', perché
-            # l'icona a sinistra o il '× 1' a destra possono agganciarsi/sganciarsi cambiando 'w' di >50px!)
-            candidate_pairs: List[tuple[float, int, int]] = []
-            for b_idx, (_, _, _, _, y_curr) in enumerate(line_boxes):
-                for t_idx, tr in enumerate(self.active_contours):
-                    if y_curr <= tr["y"] + 22.0 and (tr["y"] - y_curr) < 135.0:
-                        candidate_pairs.append((abs(y_curr - tr["y"]), b_idx, t_idx))
-
-            candidate_pairs.sort(key=lambda item: item[0])
-            box_to_track: Dict[int, int] = {}
-            used_tracks: Set[int] = set()
-            for _, b_idx, t_idx in candidate_pairs:
-                if b_idx not in box_to_track and t_idx not in used_tracks:
-                    box_to_track[b_idx] = t_idx
-                    used_tracks.add(t_idx)
-
-            for b_idx, (x, y, w, h, y_curr) in enumerate(line_boxes):
-                matched_idx = box_to_track.get(b_idx)
-
-                if matched_idx is not None and self.active_contours[matched_idx].get("matched", False):
-                    # Riga già identificata! Aggiorna solo la posizione in 0.001 ms SENZA eseguire OCR!
-                    self.active_contours[matched_idx]["y"] = y_curr
-                    self.active_contours[matched_idx]["w"] = w
-                    self.active_contours[matched_idx]["last_seen"] = now
+            # Riconosce tutte le righe visibili (0.03 ms per le righe già in cache d'inchiostro, ~8 ms solo per le nuove)
+            detected_by_mat: Dict[str, List[tuple[float, int, str, bool]]] = {}
+            for x, y, w, h, y_curr in line_boxes:
+                if x > 320:
                     continue
-
-                # Nuova riga (o riga non ancora riconosciuta durante il fade-in):
-                # Ritaglia SOLO questa singola riga ed esegui il TextRecognizer (~9 ms!)
                 pad = 6
-                crop = processed[
-                    max(0, y - pad) : min(processed.shape[0], y + h + pad),
-                    max(0, x - pad) : min(processed.shape[1], x + w + pad),
-                ]
-                if h <= 52:
-                    ocr_res, _ = ocr_engine(crop, use_det=False, use_cls=False)
-                    raw_lines = [r[0] for r in (ocr_res or []) if r and len(r) >= 1]
-                else:
-                    ocr_res, _ = ocr_engine(crop, use_det=True, use_cls=False)
-                    raw_lines = [r[1] for r in (ocr_res or []) if r and len(r) >= 2]
+                y1 = max(0, y - pad)
+                y2 = min(processed.shape[0], y + h + pad)
+                x1 = max(0, x - pad)
+                x2 = min(processed.shape[1], x + w + pad)
+                crop = processed[y1:y2, x1:x2]
 
-                recognized_mat = None
-                for raw_text in raw_lines:
-                    m = self.matcher.match_line(raw_text)
-                    if m:
-                        recognized_mat = (m[0], m[1], m[2], m[3], raw_text)
-                        break
-
-                if not recognized_mat:
-                    # Traccia comunque la riga non ancora leggibile così da seguirne il fade-in
-                    if matched_idx is not None:
-                        self.active_contours[matched_idx].update({"y": y_curr, "w": w, "last_seen": now})
-                    else:
-                        self.active_contours.append(
-                            {"y": y_curr, "w": w, "last_seen": now, "matched": False, "mat_id": ""}
-                        )
+                with self._ocr_lock:
+                    recognized = self._recognize_row(ocr_engine, crop, h, w)
+                if not recognized:
                     continue
+                mat_id, _alias, qty, _score, raw_text, has_digit = recognized
+                if mat_id in ("ethereal_glimmershard", "shattered_stability_anchor"):
+                    try:
+                        dbg_base = os.environ.get("GENSHINTRACK_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+                        dbg_dir = os.path.join(dbg_base, "debug_domain")
+                        os.makedirs(dbg_dir, exist_ok=True)
+                        cv2.imwrite(os.path.join(dbg_dir, "last_glimmershard_raw.png"), frame[y1:y2, :])
+                        cv2.imwrite(os.path.join(dbg_dir, "last_glimmershard_crop.png"), crop)
+                    except Exception:
+                        pass
+                detected_by_mat.setdefault(mat_id, []).append((y_curr, qty, raw_text, has_digit))
 
-                mat_id, alias, qty, score, raw_text = recognized_mat
+            for mat_id, mat_rows in detected_by_mat.items():
+                self._update_material_tracks(mat_id, mat_rows, now)
 
-                # Guard 1: verifica se esiste già una riga attiva dello stesso materiale alla stessa altezza Y
-                duplicate_same_band = False
-                for t_idx, tr in enumerate(self.active_contours):
-                    if t_idx != matched_idx and tr.get("matched") and tr.get("mat_id") == mat_id:
-                        if abs(y_curr - tr["y"]) < 30.0:
-                            tr["y"] = y_curr
-                            tr["w"] = w
-                            tr["last_seen"] = now
-                            duplicate_same_band = True
-                            break
-                if duplicate_same_band:
-                    continue
+            if detected_by_mat:
+                self._last_any_row_seen = now
+            elif self.active_contours and (now - self._last_any_row_seen) >= 1.25:
+                self.active_contours.clear()
 
-                if matched_idx is not None:
-                    self.active_contours[matched_idx].update(
-                        {"y": y_curr, "w": w, "last_seen": now, "matched": True, "mat_id": mat_id}
-                    )
-                else:
-                    self.active_contours.append(
-                        {"y": y_curr, "w": w, "last_seen": now, "matched": True, "mat_id": mat_id}
-                    )
+            # Controlla il popup centrale dei Domini quando non ci sono drop RICONOSCIUTI in scorrimento a sinistra.
+            # NB: non si guarda più `line_boxes`: testo qualsiasi nella ROI sinistra (es. "Leaving in 974 second(s)"
+            # sotto il popup, nomi di altri giocatori in co-op) bloccava per sempre lo scanner centrale.
+            if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= 0.45:
+                last_domain_check = now
+                try:
+                    with self._ocr_lock:
+                        dom_items = domain_scanner.process(domain_cap.capture_roi())
+                    for mat_id, qty, score in dom_items:
+                        print(f"[DOMAIN DROP] {mat_id} x{qty} (score={score:.1f})")
+                        self._queue_loot(mat_id, qty, f"domain_popup score={score:.1f}")
+                except Exception as e:
+                    print(f"[DOMAIN SCAN] Errore: {e}")
 
-                # Guard 2 (Burst High-Water Mark): conta quante righe distinte di questo materiale
-                # sono attualmente presenti a schermo in questo momento (separate da almeno 28px verticali)
-                mat_ys = sorted(
-                    tr["y"]
-                    for tr in self.active_contours
-                    if tr.get("matched") and tr.get("mat_id") == mat_id and (now - tr["last_seen"]) < 0.45
-                )
-                distinct_visible_rows: List[float] = []
-                for my in mat_ys:
-                    if not distinct_visible_rows or abs(my - distinct_visible_rows[-1]) >= 28.0:
-                        distinct_visible_rows.append(my)
-                visible_mat_count = max(1, len(distinct_visible_rows))
-
-                recent_picks = self.recent_mat_picks.get(mat_id, [])
-                if len(recent_picks) >= visible_mat_count and len(line_boxes) < 5:
-                    # Tutte le righe di questo materiale attualmente a schermo sono già state contate nel burst!
-                    continue
-
-                self.recent_mat_picks.setdefault(mat_id, []).append(now)
-                threading.Thread(target=ensure_material_local_icon, args=(mat_id,), daemon=True).start()
-                event = db.record_loot(mat_id, amount=qty, raw_ocr=raw_text)
-                if event:
-                    print(
-                        f"[OCR DROP] +{qty} {event['name_en']} / {event['name_it']} "
-                        f"(y={y_curr:.0f}, rows={visible_mat_count}, raw='{raw_text}', score={score:.1f}%)"
-                    )
-                    payload = ws_manager.build_state_payload(msg_type="loot", loot_event=event)
-                    ws_manager.broadcast_from_thread(payload)
-
-            time.sleep(0.16)
+            time.sleep(self.ACTIVE_SLEEP if (self.active_contours or line_boxes) else self.IDLE_SLEEP)
 
 
 capture_worker: Optional[ScreenCaptureOCRWorker] = None
@@ -1012,6 +1507,19 @@ async def lifespan(app: FastAPI):
     capture_worker.start()
     # Avvia controllo automatico nuove patch / nuovi PG e Armi in background senza rallentare l'avvio
     threading.Thread(target=sync_catalog_with_yatta, daemon=True, name="Yatta-AutoSync").start()
+
+    # Pre-scarica le icone di Libri Talenti / Boss / Materiali Armi (servono allo scanner dei Domini)
+    def _prefetch_domain_icons() -> None:
+        icons_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "icons")
+        for m in db.get_all_materials():
+            if m.get("category") in ("talent", "boss", "weapon_material"):
+                if not os.path.exists(os.path.join(icons_dir, f"{m['id']}.png")):
+                    try:
+                        ensure_material_local_icon(m["id"])
+                    except Exception:
+                        pass
+
+    threading.Thread(target=_prefetch_domain_icons, daemon=True, name="Icon-Prefetch").start()
     yield
     if capture_worker:
         capture_worker.stop()
@@ -1205,6 +1713,188 @@ async def update_inventory(material_id: str, body: InventoryUpdateInput):
         raise HTTPException(status_code=404, detail="Material not found")
     await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
     return updated
+
+
+class BatchInventoryItem(BaseModel):
+    material_id: str
+    quantity: int = Field(ge=0)
+
+
+class BatchInventoryInput(BaseModel):
+    updates: List[BatchInventoryItem]
+
+
+@app.post("/api/inventory/scanner/live")
+async def toggle_bag_live_scanner(enabled: bool = True):
+    if capture_worker:
+        capture_worker.bag_live_mode = enabled
+    await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return {"bag_live_running": capture_worker.bag_live_mode if capture_worker else False}
+
+
+@app.post("/api/inventory/scanner/auto-click")
+async def start_bag_auto_click_scanner(scope: str = "tracked", max_pages: int = 1):
+    if not capture_worker:
+        raise HTTPException(status_code=503, detail="Capture worker non attivo")
+    res = await asyncio.to_thread(capture_worker.run_bag_auto_click, scope, max_pages)
+    await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return res
+
+
+@app.post("/api/inventory/scanner/auto-click/stop")
+async def stop_bag_auto_click_scanner():
+    if capture_worker:
+        capture_worker.bag_auto_click_stop.set()
+    await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return {"status": "stopping"}
+
+
+@app.post("/api/inventory/scanner/scan-screen")
+async def scan_bag_screen_now(scope: str = "tracked", auto_apply: bool = False):
+    if not capture_worker:
+        raise HTTPException(status_code=503, detail="Capture worker non attivo")
+    res = await asyncio.to_thread(capture_worker.scan_bag_grid_now, scope, auto_apply)
+    if auto_apply and res.get("applied", 0) > 0:
+        await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return res
+
+
+@app.post("/api/inventory/batch-sync")
+async def batch_sync_inventory(body: BatchInventoryInput):
+    applied = 0
+    for item in body.updates:
+        if db.set_inventory_qty(item.material_id, item.quantity, sync_goals=True):
+            applied += 1
+    await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return {"status": "ok", "applied": applied}
+
+
+@app.post("/api/inventory/import-json")
+async def import_inventory_json(payload: Dict[str, Any]):
+    from inventory_scanner import parse_good_or_custom_inventory_json
+
+    updates = parse_good_or_custom_inventory_json(payload, db.get_all_materials())
+    applied = 0
+    for mid, qty in updates:
+        if db.set_inventory_qty(mid, qty, sync_goals=True):
+            applied += 1
+    await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return {"status": "ok", "applied": applied}
+
+
+@app.get("/api/inventory/export-json")
+async def export_inventory_json():
+    all_mats = db.get_all_materials()
+    good_materials: Dict[str, int] = {}
+    raw_inventory: Dict[str, int] = {}
+    for m in all_mats:
+        qty = int(m.get("inventory_qty") or 0)
+        if qty > 0:
+            raw_inventory[m["id"]] = qty
+            pascal_key = "".join(w.capitalize() for w in re.split(r"[^a-zA-Z0-9]+", m.get("name_en", m["id"])) if w)
+            if pascal_key:
+                good_materials[pascal_key] = qty
+    return {
+        "format": "GOOD",
+        "version": 2,
+        "source": "GenshinTrack v7.2",
+        "materials": good_materials,
+        "inventory": raw_inventory,
+    }
+
+
+def _sync_characters_from_enka_uid(uid: str) -> Dict[str, Any]:
+    """
+    Interroga Enka.Network (https://enka.network/api/uid/{uid}) usando solo l'UID:
+    legge i personaggi nella Vetrina in gioco (livello, ascensione e talenti attuali)
+    e aggiorna/crea automaticamente i tracker calcolando solo i materiali mancanti fino al Lv. 90!
+    Nota: i server HoYoverse non espongono i materiali dello Zaino tramite il solo UID pubblico.
+    """
+    clean_uid = re.sub(r"[^0-9]", "", uid.strip())
+    if len(clean_uid) < 6:
+        raise ValueError("UID non valido")
+
+    url = f"https://enka.network/api/uid/{clean_uid}"
+    req = urllib.request.Request(url, headers={"User-Agent": "GenshinTrack/7.2"})
+    try:
+        raw = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8"))
+    except Exception as e:
+        raise ValueError(f"Impossibile leggere l'UID da Enka.Network ({e})")
+
+    player_info = raw.get("playerInfo") or {}
+    nickname = player_info.get("nickname", clean_uid)
+    avatar_list = raw.get("avatarInfoList") or []
+    if not avatar_list:
+        return {
+            "status": "empty_showcase",
+            "nickname": nickname,
+            "synced_characters": [],
+            "message": f"Profilo '{nickname}' trovato, ma la Vetrina Personaggi è vuota o nascosta nelle impostazioni di gioco.",
+        }
+
+    char_by_yid = {str(c.get("yatta_id")): c for c in V72_CATALOG.get("characters", [])}
+    synced_names: List[str] = []
+
+    for av in avatar_list:
+        aid = str(av.get("avatarId", ""))
+        c_entry = char_by_yid.get(aid)
+        if not c_entry:
+            continue
+        prop_map = av.get("propMap") or {}
+        promote_lv = int((prop_map.get("1002") or {}).get("val") or 0)
+        cur_level = int((prop_map.get("4001") or {}).get("val") or 1)
+
+        try:
+            tpl = fetch_yatta_upgrade_template("character", aid)
+        except Exception:
+            continue
+
+        # Scala i target sottraendo i materiali già spesi fino alla fase promote_lv (0..6)
+        asc_spent_spec = {0: 0, 1: 3, 2: 13, 3: 33, 4: 63, 5: 108, 6: 168}.get(promote_lv, 0)
+        asc_spent_boss = {0: 0, 1: 0, 2: 2, 3: 6, 4: 14, 5: 26, 6: 46}.get(promote_lv, 0)
+
+        scaled_goals: List[Dict[str, Any]] = []
+        for g in tpl.get("goals", []):
+            tgt = int(g["target_qty"])
+            cat = g.get("category", "")
+            if cat == "local_specialty":
+                rem = max(0, tgt - asc_spent_spec)
+            elif cat == "boss":
+                rem = max(0, tgt - asc_spent_boss)
+            else:
+                rem = tgt
+            if rem > 0:
+                g_copy = dict(g)
+                g_copy["target_qty"] = rem
+                scaled_goals.append(g_copy)
+
+        if scaled_goals:
+            db.save_character_preset(
+                name=tpl["name"],
+                goals=scaled_goals,
+                entry_type="character",
+                is_custom=False,
+                active=True,
+                avatar_url=tpl.get("avatar_url", ""),
+            )
+            synced_names.append(f"{tpl['name']} (Lv.{cur_level}, Asc.{promote_lv}/6)")
+
+    return {
+        "status": "ok",
+        "nickname": nickname,
+        "synced_characters": synced_names,
+        "message": f"Sincronizzati {len(synced_names)} personaggi dalla Vetrina di {nickname}!",
+    }
+
+
+@app.post("/api/inventory/sync-uid/{uid}")
+async def sync_from_uid_endpoint(uid: str):
+    try:
+        res = await asyncio.to_thread(_sync_characters_from_enka_uid, uid)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await ws_manager.broadcast(ws_manager.build_state_payload(msg_type="update"))
+    return res
 
 
 @app.post("/api/loot")

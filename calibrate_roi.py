@@ -20,7 +20,9 @@ from rapidocr_onnxruntime import RapidOCR
 from grim_capture import GrimRoiCapture
 from materials_db import BilingualMaterialMatcher, MATERIALS_CATALOG
 
-CONFIG_PATH = os.path.join(os.path.dirname(__file__), "roi_config.json")
+_DATA_DIR = os.environ.get("GENSHINTRACK_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+os.makedirs(_DATA_DIR, exist_ok=True)
+CONFIG_PATH = os.path.join(_DATA_DIR, "roi_config.json")
 
 
 def load_saved_roi() -> dict:
@@ -54,6 +56,18 @@ def preprocess_for_ocr(frame: np.ndarray, threshold_val: int = 215) -> np.ndarra
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, threshold_val, 255, cv2.THRESH_BINARY)
+    # I nomi dei materiali 4★ (viola/lilla, es. 'Shattered Stability Anchor' dei Boss del Mondo)
+    # hanno luminanza ~190-205: sotto la soglia del bianco. Li recuperiamo col canale V (HSV):
+    # testo lilla = tonalità 125..158, saturazione 40..140, luminosità >= 228.
+    # (I nomi 5★ oro superano già la soglia del grigio; lo sfondo ghiaccio/neve è azzurro, hue 85..115.)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    purple = cv2.inRange(hsv, (125, 40, 228), (158, 140, 255))
+    # Rimuove le aree viola PIENE (sfondo dell'icona 4★): restano solo i tratti sottili dei caratteri,
+    # altrimenti il riquadro dell'icona gonfia l'altezza della riga oltre il limite e la riga viene scartata.
+    solid = cv2.morphologyEx(purple, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+    if cv2.countNonZero(solid):
+        purple = cv2.bitwise_and(purple, cv2.bitwise_not(cv2.dilate(solid, np.ones((5, 5), np.uint8))))
+    binary = cv2.bitwise_or(binary, purple)
     h, w = binary.shape[:2]
     if h < 220 and w < 450:
         return cv2.resize(binary, (0, 0), fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)

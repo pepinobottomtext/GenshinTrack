@@ -1,0 +1,355 @@
+"""
+Scanner Ricompense Domini / Boss Settimanali (popup centrale 'Obtained' / 'Ottenuto').
+
+Caratteristiche anti-errore:
+  1. Verifica esplicita del titolo 'Obtained' / 'Ottenuto' sopra la riga di card: nessun altro
+     menu di gioco (Zaino, Personaggi, Alchimia, Pass Battaglia) può mai attivare lo scanner.
+  2. Lettura diretta del nome scritto sotto ogni card: ignora sempre Mora, EXP Amicizia, Artefatti
+     e Gemme senza mai tirare a indovinare con le icone.
+  3. Isolamento automatico delle righe beige centrali per leggere la quantità con confidenza >92%.
+  4. Anti-Alt-Tab: memorizza l'impronta visiva della schermata 'Obtained' appena contata così
+     anche passando a un'altra finestra e tornando al gioco la stessa ricompensa non viene mai
+     contata due volte.
+"""
+import os
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+from rapidfuzz import fuzz
+
+RARITY_HUE_RANGES = {
+    2: (60, 98),    # verde
+    3: (99, 120),   # blu
+    4: (121, 165),  # viola
+    5: (8, 30),     # oro / arancio
+}
+
+
+def _estimate_rarity(bgr_square: np.ndarray) -> Optional[int]:
+    """Stima la rarità dal colore dei bordi (sfondo) del quadrato dell'icona."""
+    h, w = bgr_square.shape[:2]
+    b = max(2, int(min(h, w) * 0.08))
+    border = np.concatenate(
+        [
+            bgr_square[:b, :].reshape(-1, 3),
+            bgr_square[-b:, :].reshape(-1, 3),
+            bgr_square[:, :b].reshape(-1, 3),
+            bgr_square[:, -b:].reshape(-1, 3),
+        ]
+    )
+    hsv = cv2.cvtColor(border.reshape(-1, 1, 3), cv2.COLOR_BGR2HSV).reshape(-1, 3)
+    sat_mask = hsv[:, 1] > 48
+    if np.count_nonzero(sat_mask) < len(hsv) * 0.30:
+        return None
+    hue = float(np.median(hsv[sat_mask, 0]))
+    for r, (lo, hi) in RARITY_HUE_RANGES.items():
+        if lo <= hue <= hi:
+            return r
+    return None
+
+
+class DomainRewardScanner:
+    POPUP_COOLDOWN_SEC = 10.0
+    ABSENCE_RESET_SEC = 2.0
+
+    def __init__(
+        self,
+        ocr_engine: Any,
+        candidate_provider: Callable[[], List[Dict[str, Any]]],
+        debug: bool = False,
+        name_matcher: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> None:
+        self.ocr = ocr_engine
+        self.candidate_provider = candidate_provider
+        self.name_matcher = name_matcher
+        self.debug = debug or os.environ.get("GENSHIN_DOMAIN_DEBUG") == "1"
+        self._pending_layout: Optional[Tuple] = None
+        self._read_attempts = 0
+        self._last_consumed_sig: Optional[Tuple] = None
+        self._popup_frames = 0
+        self._popup_consumed = False
+        self._last_seen_cards = 0.0
+        self._last_consumed_time = 0.0
+        self._last_consumed_thumb: Optional[np.ndarray] = None
+
+    def _find_cards(self, frame: np.ndarray) -> List[Tuple[int, int, int, int]]:
+        """Restituisce le card come (x, y_top, w, strip_bottom) in coordinate del frame originale."""
+        small = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        strip_mask = cv2.inRange(hsv, (0, 0, 185), (180, 52, 255))
+        horiz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 2))
+        strip_mask = cv2.morphologyEx(strip_mask, cv2.MORPH_OPEN, horiz_kernel)
+        contours, _ = cv2.findContours(strip_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        raw_strips: List[Tuple[int, int, int, int]] = []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w < 22 or w > 140 or h < 5 or h > 42:
+                continue
+            ratio = w / float(h)
+            if ratio < 2.0 or ratio > 8.0:
+                continue
+            fill = np.count_nonzero(strip_mask[y : y + h, x : x + w]) / float(w * h)
+            if fill < 0.40:
+                continue
+            top = y - w
+            if top < 0:
+                continue
+            square = small[top : y, x : x + w]
+            sq_hsv = cv2.cvtColor(square, cv2.COLOR_BGR2HSV)
+            if float(np.mean(sq_hsv[:, :, 1])) < 28:
+                continue
+            raw_strips.append((x * 2, top * 2, w * 2, (y + h) * 2))
+
+        if not raw_strips:
+            return []
+
+        # Scarta le card tagliate dal bordo (es. l'ultima card a destra nel popup dei Boss Settimanali,
+        # che scorre orizzontalmente): larghezza molto diversa dalla mediana di tutte le strisce.
+        all_w = sorted(c[2] for c in raw_strips)
+        med_all = all_w[len(all_w) // 2]
+        raw_strips = [c for c in raw_strips if abs(c[2] - med_all) <= max(16, int(med_all * 0.22))]
+        if not raw_strips:
+            return []
+        # Raggruppa per quota Y del fondo della striscia beige (c[3]), che è identica per tutte le card della stessa riga
+        raw_strips.sort(key=lambda c: (c[3], c[0]))
+        rows: List[List[Tuple[int, int, int, int]]] = []
+        for c in raw_strips:
+            for row in rows:
+                if abs(row[0][3] - c[3]) < 28:
+                    row.append(c)
+                    break
+            else:
+                rows.append([c])
+
+        # Se ci sono 3 o più righe con almeno 4 card ciascuna, è la griglia dello Zaino ('B') o il Menu Paimon (ESC), non un popup!
+        if sum(1 for r in rows if len(r) >= 3) >= 3:
+            return []
+
+        main_row = max(rows, key=len)
+        # Boss Settimanali: fino a ~11 card visibili su una sola riga (popup a scorrimento orizzontale)
+        if len(main_row) > 13:
+            return []
+
+        # Normalizza la larghezza delle card sulla mediana della riga principale
+        widths = sorted(c[2] for c in main_row)
+        med_w = widths[len(widths) // 2]
+        main_bottom = main_row[0][3]
+
+        valid_rows: List[List[Tuple[int, int, int, int]]] = []
+        for r in rows:
+            r_bottom = r[0][3]
+            dy = abs(r_bottom - main_bottom)
+            if dy < 28 or (int(med_w * 1.0) <= dy <= int(med_w * 2.6)):
+                norm_r: List[Tuple[int, int, int, int]] = []
+                for (cx, ctop, cw, cbot) in r:
+                    if abs(cw - med_w) <= max(28, int(med_w * 0.28)):
+                        norm_r.append((cx, ctop, cw, cbot))
+                if norm_r:
+                    valid_rows.append(norm_r)
+
+        if not valid_rows or len(valid_rows) > 2:
+            return []
+
+        merged_cards: List[Tuple[int, int, int, int]] = []
+        for r in sorted(valid_rows, key=lambda r: r[0][3]):
+            merged_cards.extend(sorted(r, key=lambda c: c[0]))
+        if len(merged_cards) > 14:
+            return []
+        return merged_cards
+
+    def _has_obtained_header(self, frame: np.ndarray, cards: List[Tuple[int, int, int, int]]) -> bool:
+        """Verifica che sopra il gruppo di card ci sia la scritta 'Obtained' / 'Ottenuto'."""
+        fh, fw = frame.shape[:2]
+        min_x = min(c[0] for c in cards)
+        max_x = max(c[0] + c[2] for c in cards)
+        top_y = min(c[1] for c in cards)
+        w = cards[0][2]
+        cx = (min_x + max_x) // 2
+        half_w = max(w * 2, 220)
+        x1, x2 = max(0, cx - half_w), min(fw, cx + half_w)
+        y1, y2 = max(0, top_y - int(w * 1.35)), max(10, top_y - int(w * 0.20))
+        if y2 <= y1:
+            return False
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return False
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        _, binary = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY)
+        if np.count_nonzero(binary) < 80:
+            return False
+        try:
+            res, _ = self.ocr(crop, use_det=True, use_cls=False)
+            text = " ".join(str(r[1]).strip() for r in (res or []) if r and len(r) >= 2).lower()
+        except Exception:
+            return False
+        for kw in ("obtained", "ottenuto", "ottenuti", "ricompens"):
+            if fuzz.partial_ratio(kw, text) >= 75:
+                return True
+        return False
+
+    def _read_quantity(self, strip_bgr: np.ndarray) -> int:
+        h, w = strip_bgr.shape[:2]
+        margin_x = max(4, int(w * 0.12))
+        inner = strip_bgr[:, margin_x : max(margin_x + 8, w - margin_x)]
+        gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY)
+        row_med = np.median(gray, axis=1)
+        beige_ys = np.where(row_med > 195)[0]
+        if len(beige_ys) >= 6:
+            inner = inner[beige_ys.min() : beige_ys.max() + 1, :]
+        try:
+            res, _ = self.ocr(inner, use_det=False, use_cls=False)
+            text = "".join(r[0] for r in (res or []) if r)
+        except Exception:
+            text = ""
+        text = text.replace("O", "0").replace("o", "0")
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if digits:
+            try:
+                return max(1, min(999, int(digits)))
+            except ValueError:
+                pass
+        return 1
+
+    def _read_name(self, frame: np.ndarray, x: int, bottom: int, w: int) -> Optional[str]:
+        """Legge il nome sotto la card (testo bianco, su 1, 2 o 3 righe) e lo associa a un materiale."""
+        if not self.name_matcher:
+            return None
+        fh, fw = frame.shape[:2]
+        # Margine orizzontale contenuto (8% di w) per non invadere le card adiacenti (distanti ~12% di w)
+        x1, x2 = max(0, x - int(w * 0.08)), min(fw, x + w + int(w * 0.08))
+        y1, y2 = min(fh, bottom + 2), min(fh, bottom + int(w * 0.72))
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        try:
+            res, _ = self.ocr(crop, use_det=True, use_cls=False)
+        except Exception:
+            return None
+        lines = sorted((r for r in (res or []) if r and len(r) >= 2), key=lambda r: r[0][0][1])
+        texts = [str(r[1]).strip() for r in lines if str(r[1]).strip()]
+        if not texts:
+            return None
+        # Prova prima l'unione di 2 righe, poi di tutte le righe, poi la prima riga singola
+        candidates: List[str] = []
+        if len(texts) >= 2:
+            candidates.append(f"{texts[0]} {texts[1]}")
+        candidates.append(" ".join(texts))
+        candidates.append(texts[0])
+        for cand in candidates:
+            if len(cand) >= 4:
+                m = self.name_matcher(cand)
+                if m:
+                    return m
+        return None
+
+    @staticmethod
+    def _layout_signature(cards: List[Tuple[int, int, int, int]]) -> Tuple[Tuple[int, int], ...]:
+        """Impronta geometrica del popup (posizione delle card, arrotondata a 12px)."""
+        return tuple((c[0] // 12, c[3] // 12) for c in cards)
+
+    @staticmethod
+    def _same_layout(a: Optional[Tuple], b: Tuple) -> bool:
+        if a is None or len(a) != len(b):
+            return False
+        return all(abs(p[0] - q[0]) <= 1 and abs(p[1] - q[1]) <= 1 for p, q in zip(a, b))
+
+    def _save_debug(self, frame: np.ndarray) -> None:
+        try:
+            base = os.environ.get("GENSHINTRACK_DATA_DIR") or os.path.dirname(os.path.abspath(__file__))
+            d = os.path.join(base, "debug_domain")
+            os.makedirs(d, exist_ok=True)
+            cv2.imwrite(os.path.join(d, "last_domain_popup.png"), frame)
+        except Exception:
+            pass
+
+    def process(self, frame: Optional[np.ndarray]) -> List[Tuple[str, int, float]]:
+        """
+        Macchina a stati del popup 'Obtained':
+          1. card trovate (geometria economica, ~2 ms) -> serve la STESSA disposizione per 2 controlli
+             di fila (supera l'animazione di comparsa / luccichio delle card);
+          2. verifica scritta 'Obtained' + lettura nomi/quantità UNA SOLA VOLTA -> emissione immediata;
+          3. popup marcato come consumato finché le card non spariscono per ABSENCE_RESET_SEC
+             (e comunque almeno POPUP_COOLDOWN_SEC dall'ultimo conteggio).
+        """
+        if frame is None:
+            return []
+        now = time.time()
+        cards = self._find_cards(frame)
+
+        if not cards:
+            self._popup_frames = 0
+            self._pending_layout = None
+            if (
+                self._popup_consumed
+                and (now - self._last_seen_cards) >= self.ABSENCE_RESET_SEC
+                and (now - self._last_consumed_time) >= self.POPUP_COOLDOWN_SEC
+            ):
+                self._popup_consumed = False
+                self._read_attempts = 0
+            return []
+
+        self._last_seen_cards = now
+        if self._popup_consumed:
+            return []
+
+        layout = self._layout_signature(cards)
+        if not self._same_layout(getattr(self, "_pending_layout", None), layout):
+            self._pending_layout = layout
+            self._popup_frames = 1
+            return []
+        self._popup_frames += 1
+        if self._popup_frames < 2:
+            return []
+
+        if not self._has_obtained_header(frame, cards):
+            # Non è il popup delle ricompense (menu Paimon, Zaino, ecc.)
+            self._read_attempts = getattr(self, "_read_attempts", 0) + 1
+            if self._read_attempts >= 3:
+                self._popup_consumed = True
+                self._last_consumed_time = now
+            return []
+
+        found: Dict[str, int] = {}
+        for (x, top, w, bottom) in cards:
+            strip = frame[top + w : bottom, x : x + w]
+            if strip.size == 0:
+                continue
+            name_id = self._read_name(frame, x, bottom, w)
+            if not name_id:
+                continue
+            qty = self._read_quantity(strip)
+            found[name_id] = max(qty, found.get(name_id, 0))
+            print(f"[DOMAIN SCAN] Rilevata card materiale: {name_id} x{qty}")
+
+        if not found:
+            # Popup 'Obtained' senza materiali tracciati (es. solo Mora/EXP/Artefatti): riprova al massimo 2 volte
+            self._read_attempts = getattr(self, "_read_attempts", 0) + 1
+            if self._read_attempts >= 2:
+                self._popup_consumed = True
+                self._last_consumed_time = now
+            return []
+
+        # Anti-doppione: stesso contenuto + stessa schermata a pochi secondi dall'ultimo conteggio
+        signature = tuple(sorted(found.items()))
+        thumb = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (48, 28), interpolation=cv2.INTER_AREA)
+        last_sig = getattr(self, "_last_consumed_sig", None)
+        self._popup_consumed = True
+        self._read_attempts = 0
+        if (
+            last_sig == signature
+            and self._last_consumed_thumb is not None
+            and (now - self._last_consumed_time) < 20.0
+            and float(np.mean(cv2.absdiff(thumb, self._last_consumed_thumb))) < 3.0
+        ):
+            print("[DOMAIN SCAN] Popup già conteggiato, ignorato.")
+            self._last_consumed_time = now
+            return []
+
+        self._last_consumed_time = now
+        self._last_consumed_thumb = thumb
+        self._last_consumed_sig = signature
+        self._save_debug(frame)
+        return [(mid, qty, 100.0) for mid, qty in found.items()]

@@ -417,7 +417,25 @@ print("ROI_RESULT:" + json.dumps(res["box"]))
 
 
 def _tkinter_rubberband_roi() -> Optional[Tuple[int, int, int, int]]:
-    """Selettore rettangolare a tutto schermo per Windows e macOS."""
+    """Selettore rettangolare a tutto schermo per Windows e macOS (eseguito in sottoprocesso isolato)."""
+    if os.environ.get("GENSHINTRACK_TK_SUBPROC") != "1":
+        try:
+            env = os.environ.copy()
+            env["GENSHINTRACK_TK_SUBPROC"] = "1"
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--select-roi"]
+            else:
+                code = "import json; from capture_adapter import _tkinter_rubberband_roi; print('ROI_RESULT:' + json.dumps(_tkinter_rubberband_roi()))"
+                cmd = [sys.executable, "-c", code]
+            proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60.0, text=True)
+            for line in proc.stdout.splitlines():
+                if line.startswith("ROI_RESULT:"):
+                    data = json.loads(line.split("ROI_RESULT:", 1)[1])
+                    if data and len(data) == 4:
+                        return (int(data[0]), int(data[1]), int(data[2]), int(data[3]))
+            return None
+        except Exception:
+            pass
     try:
         import tkinter as tk
 

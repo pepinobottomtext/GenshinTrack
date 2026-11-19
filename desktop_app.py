@@ -23,8 +23,19 @@ import cv2
 import numpy as np
 import uvicorn
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(BASE_DIR, "static", "app_icon.png")
+
+if sys.platform == "win32":
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # Per-Monitor DPI Aware su Windows 10/11 (1440p/4K)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 
 def ensure_app_icon() -> str:
@@ -283,7 +294,35 @@ def main() -> None:
     parser.add_argument("--anchor", default="top-center", help="Posizione iniziale HUD")
     parser.add_argument("--no-capture", action="store_true", help="Avvia con cattura OCR disattivata")
     parser.add_argument("--minimized", action="store_true", help="Avvia direttamente ridotto in tray (Solo HUD)")
+    parser.add_argument("--hud-only", action="store_true", help="Avvia solo il processo figlio dell'HUD Overlay")
+    parser.add_argument("--select-roi", action="store_true", help="Avvia solo il selettore grafico ROI")
     args = parser.parse_args()
+
+    # Su Windows/macOS imposta una cartella dati utente persistente (%APPDATA%\GenshinTrack)
+    if not os.environ.get("GENSHINTRACK_DATA_DIR") and getattr(sys, "frozen", False):
+        if sys.platform == "win32":
+            appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+            os.environ["GENSHINTRACK_DATA_DIR"] = os.path.join(appdata, "GenshinTrack")
+        elif sys.platform == "darwin":
+            os.environ["GENSHINTRACK_DATA_DIR"] = os.path.expanduser("~/Library/Application Support/GenshinTrack")
+        else:
+            os.environ["GENSHINTRACK_DATA_DIR"] = os.path.expanduser("~/.local/share/GenshinTrack")
+        os.makedirs(os.environ["GENSHINTRACK_DATA_DIR"], exist_ok=True)
+
+    # Supporto PyInstaller: se invocato come sottoprocesso '--hud-only' o '--select-roi', esegui ed esci
+    if args.hud_only:
+        from overlay_adapter import run_platform_overlay
+
+        run_platform_overlay(ws_url=f"ws://127.0.0.1:{args.port}/ws/live", anchor=args.anchor)
+        return
+
+    if args.select_roi:
+        import json
+        from capture_adapter import _tkinter_rubberband_roi
+
+        os.environ["GENSHINTRACK_TK_SUBPROC"] = "1"
+        print("ROI_RESULT:" + json.dumps(_tkinter_rubberband_roi()))
+        return
 
     ensure_app_icon()
 
@@ -305,18 +344,35 @@ def main() -> None:
     server_thread.start()
     wait_for_backend_ready(args.port)
 
-    # 2. Avvia il processo dell'Overlay HUD In-Game (Wayland Layer-Shell su Linux, Topmost Click-Through su Win/Mac)
-    hud_cmd = [
-        sys.executable,
-        os.path.join(BASE_DIR, "overlay_adapter.py"),
-    ]
+    # 2. Avvia il processo dell'Overlay HUD In-Game (funziona sia da script Python sia da .exe PyInstaller)
+    if getattr(sys, "frozen", False):
+        hud_cmd = [sys.executable, "--hud-only", "--port", str(args.port), "--anchor", args.anchor]
+    else:
+        hud_cmd = [
+            sys.executable,
+            os.path.join(BASE_DIR, "overlay_adapter.py"),
+        ]
     hud_proc: Optional[subprocess.Popen] = None
     try:
         hud_proc = subprocess.Popen(hud_cmd, cwd=BASE_DIR)
 
         # 3. Avvia la Finestra Desktop Nativa di sistema
         if sys.platform.startswith("linux"):
-            run_linux_gtk_desktop(args.port, hud_proc)
+            try:
+                run_linux_gtk_desktop(args.port, hud_proc)
+            except Exception as e:
+                print(f"[DESKTOP] GTK3/WebKit2 nativo non disponibile ({e}), fallback a finestra universale...")
+                try:
+                    run_cross_platform_pywebview(args.port, hud_proc)
+                except Exception as e2:
+                    print(f"[DESKTOP] pywebview non disponibile ({e2}), apertura nel browser predefinito...")
+                    import webbrowser
+                    webbrowser.open(f"http://127.0.0.1:{args.port}/")
+                    try:
+                        while True:
+                            time.sleep(1)
+                    except KeyboardInterrupt:
+                        pass
         else:
             run_cross_platform_pywebview(args.port, hud_proc)
     except KeyboardInterrupt:

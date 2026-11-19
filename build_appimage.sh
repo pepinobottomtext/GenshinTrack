@@ -2,7 +2,8 @@
 set -e
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT_DIR="$(dirname "$APP_DIR")"
+OUT_DIR="${GENSHINTRACK_OUT_DIR:-$(dirname "$APP_DIR")}"
+mkdir -p "$OUT_DIR"
 OUT_APPIMAGE="$OUT_DIR/GenshinTrack-x86_64.AppImage"
 OUT_PORTABLE_TAR="$OUT_DIR/GenshinTrack-Linux.tar.gz"
 STAGE_DIR="/tmp/GenshinTrack-AppDir-$$"
@@ -11,6 +12,20 @@ BUNDLE_DIR="$STAGE_DIR/GenshinTrack"
 echo "========================================================"
 echo "  🚀 Creazione GenshinTrack-x86_64.AppImage (Zero-Deps) "
 echo "========================================================"
+
+# Se .venv non esiste ancora (es. su GitHub Actions CI), crealo al volo con uv
+if [ ! -x "$APP_DIR/.venv/bin/python" ]; then
+    echo "[0/5] Preparazione ambiente Python 3.12 standalone..."
+    if ! command -v uv >/dev/null 2>&1; then
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    fi
+    uv python install 3.12
+    uv venv "$APP_DIR/.venv" --python 3.12
+    uv pip install --python "$APP_DIR/.venv/bin/python" \
+        fastapi "uvicorn[standard]" websockets opencv-python numpy \
+        rapidfuzz rapidocr-onnxruntime mss pywebview pillow pycairo PyGObject
+fi
 
 rm -rf "$STAGE_DIR"
 mkdir -p "$BUNDLE_DIR/app" "$BUNDLE_DIR/python" "$BUNDLE_DIR/native/lib" "$BUNDLE_DIR/native/bin" "$BUNDLE_DIR/native/girepository-1.0"
@@ -52,23 +67,27 @@ find "$BUNDLE_DIR/python" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/n
 # Strip dei simboli di debug dalle librerie .so non strippate in site-packages per ridurre il peso
 find "$SITE_PKGS" -name "*.so*" -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
 
-# 4. Inclusione librerie native di sistema e tool Wayland/X11 che potrebbero mancare sul PC dell'amico
+# 4. Inclusione librerie native di sistema (sia layout Arch /usr/lib sia Ubuntu/Debian /usr/lib/x86_64-linux-gnu)
 echo "[4/5] Inclusione librerie native (GtkLayerShell, GI, AppIndicator, grim, slurp, xdotool)..."
-for lib_pattern in \
-    /usr/lib/libgirepository-2.0.so* \
-    /usr/lib/libgirepository-1.0.so* \
-    /usr/lib/libgtk-layer-shell.so* \
-    /usr/lib/libayatana-appindicator3.so* \
-    /usr/lib/libayatana-indicator3.so* \
-    /usr/lib/libayatana-ido3-0.4.so* \
-    /usr/lib/libdbusmenu-gtk3.so* \
-    /usr/lib/libdbusmenu-glib.so* \
-    /usr/lib/libxdo.so* \
-    /usr/lib/libXtst.so*; do
-    for f in $lib_pattern; do
-        if [ -e "$f" ]; then
-            cp -a "$f" "$BUNDLE_DIR/native/lib/"
-        fi
+for lib_dir in /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu; do
+    [ -d "$lib_dir" ] || continue
+    for lib_name in \
+        libgirepository-2.0.so* \
+        libgirepository-1.0.so* \
+        libgtk-layer-shell.so* \
+        libayatana-appindicator3.so* \
+        libayatana-indicator3.so* \
+        libayatana-ido3-0.4.so* \
+        libdbusmenu-gtk3.so* \
+        libdbusmenu-glib.so* \
+        libxdo.so* \
+        libXtst.so* \
+        libffi.so*; do
+        for f in "$lib_dir"/$lib_name; do
+            if [ -e "$f" ]; then
+                cp -a "$f" "$BUNDLE_DIR/native/lib/" 2>/dev/null || true
+            fi
+        done
     done
 done
 
@@ -79,9 +98,11 @@ for bin_tool in grim slurp xdotool; do
     fi
 done
 
-if [ -d /usr/lib/girepository-1.0 ]; then
-    cp -a /usr/lib/girepository-1.0/*.typelib "$BUNDLE_DIR/native/girepository-1.0/" 2>/dev/null || true
-fi
+for gi_dir in /usr/lib/girepository-1.0 /usr/lib64/girepository-1.0 /usr/lib/x86_64-linux-gnu/girepository-1.0; do
+    if [ -d "$gi_dir" ]; then
+        cp -a "$gi_dir"/*.typelib "$BUNDLE_DIR/native/girepository-1.0/" 2>/dev/null || true
+    fi
+done
 
 # Crea il launcher interno AppRun
 cat > "$BUNDLE_DIR/AppRun" <<'APPRUN_EOF'
@@ -145,7 +166,7 @@ cat > "$OUT_APPIMAGE" <<'HEADER_EOF'
 #!/usr/bin/env bash
 set -e
 
-APP_VERSION="7.2.8"
+APP_VERSION="7.2.9"
 RUNTIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/GenshinTrack/runtime-$APP_VERSION"
 SELF_PATH="$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")"
 
@@ -188,7 +209,3 @@ echo "✅ AppImage Standalone creato con successo!"
 echo "   📦 File singolo: $OUT_APPIMAGE ($SIZE_APPIMAGE)"
 echo "   📦 Archivio:     $OUT_PORTABLE_TAR"
 echo "========================================================"
-echo "Il tuo amico deve solo:"
-echo "  1. Fare Tasto Destro -> Proprietà -> Permessi -> 'Consenti esecuzione' (oppure chmod +x)"
-echo "  2. Fare Doppio Clic su GenshinTrack-x86_64.AppImage!"
-echo "     (Zero sudo, zero password, zero pip/pacman, funziona subito e si aggiunge da solo al menu Start!)"

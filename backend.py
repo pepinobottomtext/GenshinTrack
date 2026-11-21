@@ -1404,7 +1404,7 @@ class ScreenCaptureOCRWorker:
             bright_ratio = np.count_nonzero(processed) / float(processed.size)
             if bright_ratio < 0.0012 or bright_ratio > 0.45:
                 # Controlla il popup centrale dei Domini solo quando non stanno scorrendo righe a sinistra
-                if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= 0.45:
+                if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= self.DOMAIN_INTERVAL:
                     last_domain_check = now
                     try:
                         with self._ocr_lock:
@@ -1480,7 +1480,7 @@ class ScreenCaptureOCRWorker:
             # Controlla il popup centrale dei Domini quando non ci sono drop RICONOSCIUTI in scorrimento a sinistra.
             # NB: non si guarda più `line_boxes`: testo qualsiasi nella ROI sinistra (es. "Leaving in 974 second(s)"
             # sotto il popup, nomi di altri giocatori in co-op) bloccava per sempre lo scanner centrale.
-            if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= 0.45:
+            if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= self.DOMAIN_INTERVAL:
                 last_domain_check = now
                 try:
                     with self._ocr_lock:

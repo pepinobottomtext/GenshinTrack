@@ -30,6 +30,26 @@ def get_hyprland_monitors() -> list:
         return []
 
 
+def is_genshin_track_active_window() -> bool:
+    """Restituisce True se la finestra attualmente in primo piano su Hyprland è GenshinTrack stesso."""
+    try:
+        res = subprocess.run(
+            ["hyprctl", "activewindow", "-j"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=0.5,
+            check=True,
+        )
+        aw = json.loads(res.stdout.decode("utf-8"))
+        cls = (aw.get("class") or "").strip().lower()
+        title = (aw.get("title") or "").strip().lower()
+        if "genshintrack" in cls or "genshintrack" in title:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def get_genshin_window() -> Optional[Dict]:
     """Cerca la finestra reale del gioco Genshin Impact tra i client di Hyprland (escludendo browser e tracker)."""
     try:

@@ -23,6 +23,7 @@ const FALLBACK_ICON =
   );
 
 const CATEGORY_LABELS = {
+  gem: "Gemme Elementali",
   local_specialty: "Specialità Locale",
   mob_drop: "Drop Mob / Elite",
   boss: "Boss PG",
@@ -37,13 +38,13 @@ const CATEGORY_LABELS = {
 
 // Ascensione Personaggio per fase (0..6) cumulativa:
 const CHAR_ASC_CUMULATIVE = {
-  0: { specialty: 0, boss: 0, mob: [0, 0, 0] },
-  1: { specialty: 3, boss: 0, mob: [3, 0, 0] },
-  2: { specialty: 13, boss: 2, mob: [18, 0, 0] },
-  3: { specialty: 33, boss: 6, mob: [18, 12, 0] },
-  4: { specialty: 63, boss: 14, mob: [18, 30, 0] },
-  5: { specialty: 108, boss: 26, mob: [18, 30, 12] },
-  6: { specialty: 168, boss: 46, mob: [18, 30, 36] },
+  0: { specialty: 0, boss: 0, mob: [0, 0, 0], gem: [0, 0, 0, 0] },
+  1: { specialty: 3, boss: 0, mob: [3, 0, 0], gem: [1, 0, 0, 0] },
+  2: { specialty: 13, boss: 2, mob: [18, 0, 0], gem: [1, 3, 0, 0] },
+  3: { specialty: 33, boss: 6, mob: [18, 12, 0], gem: [1, 9, 0, 0] },
+  4: { specialty: 63, boss: 14, mob: [18, 30, 0], gem: [1, 9, 3, 0] },
+  5: { specialty: 108, boss: 26, mob: [18, 30, 12], gem: [1, 9, 9, 0] },
+  6: { specialty: 168, boss: 46, mob: [18, 30, 36], gem: [1, 9, 9, 6] },
 };
 
 // Costo per SINGOLO Talento da Liv. startLvl (1..10) a Liv. targetLvl (1..10):
@@ -189,6 +190,26 @@ function buildMaterialFamilies() {
         rep,
         search_blob: grp.map((x) => `${x.name_en} ${x.name_it}`).join(" ").toLowerCase(),
         badge: "Set Dominio Armi (2★-5★)",
+      });
+    }
+  }
+
+  // 5b. Elemental Ascension Gems (gruppi consecutivi da 4 rarità: [2★ Sliver, 3★ Fragment, 4★ Chunk, 5★ Gemstone])
+  const gems = sorted.filter((m) => m.category === "gem");
+  for (let i = 0; i < gems.length; i += 4) {
+    const grp = gems.slice(i, i + 4);
+    if (grp.length === 4) {
+      const rep = grp[3]; // 5★ Gemstone icon
+      const famId = `fam_gem_${grp[0].id}`;
+      grp.forEach((x) => (matIdToFamilyId[x.id] = famId));
+      materialFamilies.push({
+        family_id: famId,
+        type: "elemental_gem",
+        filter_cat: "gem",
+        tiers: grp.map((x) => x.id),
+        rep,
+        search_blob: grp.map((x) => `${x.name_en} ${x.name_it}`).join(" ").toLowerCase(),
+        badge: "Set Gemme Elementali (2★-5★)",
       });
     }
   }
@@ -1326,6 +1347,12 @@ function computeStageRangeCosts(fromAsc, toAsc, fromTal, toTal) {
       Math.max(0, ascTarget.mob[1] - ascStart.mob[1]),
       Math.max(0, ascTarget.mob[2] - ascStart.mob[2]),
     ];
+    const diffGem = [
+      Math.max(0, (ascTarget.gem ? ascTarget.gem[0] : 0) - (ascStart.gem ? ascStart.gem[0] : 0)),
+      Math.max(0, (ascTarget.gem ? ascTarget.gem[1] : 0) - (ascStart.gem ? ascStart.gem[1] : 0)),
+      Math.max(0, (ascTarget.gem ? ascTarget.gem[2] : 0) - (ascStart.gem ? ascStart.gem[2] : 0)),
+      Math.max(0, (ascTarget.gem ? ascTarget.gem[3] : 0) - (ascStart.gem ? ascStart.gem[3] : 0)),
+    ];
 
     const t1 = getSingleTalentCost(toTal[0], fromTal[0]);
     const t2 = getSingleTalentCost(toTal[1], fromTal[1]);
@@ -1362,6 +1389,11 @@ function computeStageRangeCosts(fromAsc, toAsc, fromTal, toTal) {
         addQty(fam.tiers[2], totalBooks[2]);
       } else if (fam.type === "boss_weekly") {
         addQty(fam.tiers[0], totalWeeklyBoss);
+      } else if (fam.type === "elemental_gem") {
+        addQty(fam.tiers[0], diffGem[0]);
+        addQty(fam.tiers[1], diffGem[1]);
+        addQty(fam.tiers[2], diffGem[2]);
+        addQty(fam.tiers[3], diffGem[3]);
       } else {
         fam.tiers.forEach((tid) => addQty(tid, 100));
       }

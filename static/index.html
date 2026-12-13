@@ -126,6 +126,7 @@
           />
           <select id="inv-category" class="input-select" onchange="renderInventory()">
             <option value="all">Tutte le categorie</option>
+            <option value="gem">Gemme Elementali (2★-5★)</option>
             <option value="local_specialty">Specialità Locali (PG)</option>
             <option value="mob_drop">Drop Mob Comuni & Elite (PG + Armi)</option>
             <option value="boss">Materiali Boss (PG)</option>
@@ -222,6 +223,7 @@
               />
               <div class="cat-pills">
                 <button type="button" class="cat-pill active" data-cat="all" onclick="setModalMatCat('all')">Tutti</button>
+                <button type="button" class="cat-pill" data-cat="gem" onclick="setModalMatCat('gem')">Gemme Elementali</button>
                 <button type="button" class="cat-pill" data-cat="local_specialty" onclick="setModalMatCat('local_specialty')">Specialità</button>
                 <button type="button" class="cat-pill" data-cat="boss_world" onclick="setModalMatCat('boss_world')">Boss Ascensione</button>
                 <button type="button" class="cat-pill" data-cat="mob_drop" onclick="setModalMatCat('mob_drop')">Famiglie Mob / Elite</button>
@@ -369,6 +371,7 @@
         <div class="form-row">
           <label>Categoria</label>
           <select id="mat-cat-input" class="input-select">
+            <option value="gem">Gemma Elementale (PG — 2★-5★)</option>
             <option value="local_specialty">Specialità Locale (PG — 168x)</option>
             <option value="mob_drop">Drop Mob Comune / Elite (PG & Armi)</option>
             <option value="boss">Materiale Boss (PG — 46x)</option>

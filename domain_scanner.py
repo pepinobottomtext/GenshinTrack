@@ -52,7 +52,7 @@ def _estimate_rarity(bgr_square: np.ndarray) -> Optional[int]:
 
 class DomainRewardScanner:
     POPUP_COOLDOWN_SEC = 10.0
-    ABSENCE_RESET_SEC = 2.0
+    ABSENCE_RESET_SEC = 0.85
 
     def __init__(
         self,
@@ -152,6 +152,52 @@ class DomainRewardScanner:
 
         if not valid_rows or len(valid_rows) > 2:
             return []
+
+        if len(valid_rows) == 1 and len(valid_rows[0]) >= 3:
+            r_sorted = sorted(valid_rows[0], key=lambda c: c[0])
+            expected_step = int(round(med_w * 1.134))
+            # Se nella riga standard a 5 card di un Dominio (Companionship EXP, Mora, 3 materiali)
+            # la card 2★ finale a destra non è stata presa da strip_mask (es. alone verde sulla striscia beige)
+            # e l'ultima card rilevata è ancora spostata a sinistra rispetto al centro del frame,
+            # aggiungi lo slot finale a +expected_step se sopra c'è un quadrato d'icona valido!
+            fh_s, fw_s = small.shape[:2]
+            if len(r_sorted) == 4:
+                gaps = [r_sorted[i + 1][0] - r_sorted[i][0] for i in range(3)]
+                if all(abs(g - expected_step) <= int(expected_step * 0.25) for g in gaps):
+                    span_center = (r_sorted[0][0] + r_sorted[-1][0] + med_w) // 2
+                    frame_cx = frame.shape[1] // 2
+                    # Se il centro delle 4 card è spostato a sinistra di > 40px rispetto al centro schermo,
+                    # manca la 5ª card a destra!
+                    if frame_cx - span_center >= int(med_w * 0.35):
+                        c5_x = r_sorted[-1][0] + int(round(sum(gaps) / 3.0))
+                        c5_top = r_sorted[-1][1]
+                        c5_bot = r_sorted[-1][3]
+                        if c5_x + med_w < frame.shape[1] - 10:
+                            r_sorted.append((c5_x, c5_top, med_w, c5_bot))
+                            valid_rows = [r_sorted]
+
+        # Regola spaziale della griglia card: su ogni riga le card sono separate da un passo costante (~w + 22px).
+        # Se durante il luccichio di una card 4★/5★ la sua striscia beige scompare in 1 frame lasciando un "buco"
+        # tra le card della riga (es. vede 4 card su 5 con un gap doppio in mezzo), ricostruisce automaticamente
+        # la card mancante nel buco così non viene mai persa né fa saltare la firma del layout!
+        repaired_rows: List[List[Tuple[int, int, int, int]]] = []
+        for r in valid_rows:
+            if len(r) >= 2:
+                r_sorted = sorted(r, key=lambda c: c[0])
+                expected_step = int(round(med_w * 1.134))
+                filled_r: List[Tuple[int, int, int, int]] = [r_sorted[0]]
+                for i in range(len(r_sorted) - 1):
+                    curr_c = r_sorted[i]
+                    next_c = r_sorted[i + 1]
+                    gap = next_c[0] - curr_c[0]
+                    if int(expected_step * 1.75) <= gap <= int(expected_step * 2.35):
+                        mid_x = (curr_c[0] + next_c[0]) // 2
+                        filled_r.append((mid_x, curr_c[1], med_w, curr_c[3]))
+                    filled_r.append(next_c)
+                repaired_rows.append(filled_r)
+            else:
+                repaired_rows.append(r)
+        valid_rows = repaired_rows
 
         merged_cards: List[Tuple[int, int, int, int]] = []
         for r in sorted(valid_rows, key=lambda r: r[0][3]):
@@ -302,10 +348,27 @@ class DomainRewardScanner:
         if not texts:
             return None
 
-        # Scarto immediato per Mora / EXP Amicizia / EXP Personaggio senza invocare il fuzzy matcher
+        # Scarto immediato per Mora / EXP / Primogemme senza invocare il fuzzy matcher
         joined_low = " ".join(texts).lower()
-        if joined_low in ("mora", "companionship exp", "character exp", "adventure exp", "esp affinità", "esp personaggio"):
+        if joined_low in (
+            "mora",
+            "primogem",
+            "primogems",
+            "primogemma",
+            "primogemme",
+            "companionship exp",
+            "character exp",
+            "adventure exp",
+            "esp affinità",
+            "esp personaggio",
+            "esp avventura",
+        ):
             return None
+
+        cand_rarities: Dict[str, int] = {}
+        if card_rarity is not None:
+            for item in self.candidate_provider() or []:
+                cand_rarities[item["id"]] = int(item.get("rarity", 0))
 
         candidates: List[str] = []
         if len(texts) >= 2:
@@ -315,10 +378,14 @@ class DomainRewardScanner:
         for cand in candidates:
             if len(cand) >= 4:
                 # Se il nome finisce con '..' (troncato da Genshin) o se il match diretto ha rarità diversa dalla card,
-                # usa il matcher per prefisso + rarità!
+                # usa il matcher per prefisso + rarità (essenziale per Gemme Elementali & Dominio Armi)!
                 is_truncated = cand.endswith(".") or ".." in cand
                 m = None if is_truncated else self.name_matcher(cand)
                 if m:
+                    if card_rarity is not None and m in cand_rarities and cand_rarities[m] != card_rarity:
+                        m_rar = self._match_truncated_by_rarity(cand, card_rarity)
+                        if m_rar:
+                            return m_rar
                     return m
                 m_rar = self._match_truncated_by_rarity(cand, card_rarity)
                 if m_rar:
@@ -360,16 +427,35 @@ class DomainRewardScanner:
         cards = self._find_cards(frame)
 
         if not cards:
+            # Se l'utente ha chiuso rapidamente la schermata 'Obtained' prima del 2° controllo ma avevamo
+            # già letto e confermato dei materiali nel 1° frame, emettili subito invece di perderli!
+            pending = getattr(self, "_pending_found", None)
+            if pending and not self._popup_consumed:
+                self._pending_found = None
+                self._popup_frames = 0
+                self._pending_layout = None
+                self._popup_consumed = True
+                self._last_consumed_time = now
+                return [(mid, qty, 100.0) for mid, qty in pending.items()]
             self._popup_frames = 0
             self._pending_layout = None
-            if (
-                self._popup_consumed
-                and (now - self._last_seen_cards) >= self.ABSENCE_RESET_SEC
-                and (now - self._last_consumed_time) >= self.POPUP_COOLDOWN_SEC
+            self._pending_found = None
+            if self._popup_consumed and (
+                (now - self._last_seen_cards) >= self.ABSENCE_RESET_SEC
+                or (now - self._last_consumed_time) >= 18.0
             ):
                 self._popup_consumed = False
                 self._read_attempts = 0
             return []
+
+        # Se sono passati almeno 16 secondi dall'ultimo popup consumato (tempo minimo di una nuova run
+        # di dominio), sblocca automaticamente _popup_consumed anche se l'utente aveva fatto Alt-Tab
+        # proprio mentre chiudeva il vecchio popup!
+        if self._popup_consumed and (now - self._last_consumed_time) >= 16.0:
+            self._popup_consumed = False
+            self._read_attempts = 0
+            self._pending_layout = None
+            self._popup_frames = 0
 
         self._last_seen_cards = now
         if self._popup_consumed:
@@ -379,6 +465,22 @@ class DomainRewardScanner:
         if not self._same_layout(getattr(self, "_pending_layout", None), layout):
             self._pending_layout = layout
             self._popup_frames = 1
+            self._pending_found = None
+            # Pre-legge già al 1° frame valido: se l'utente chiude il popup prima del 2° controllo, non si perde nulla!
+            if self._has_obtained_header(frame, cards):
+                first_found: Dict[str, int] = {}
+                for (x, top, w, bottom) in cards:
+                    strip = frame[top + w : bottom, x : x + w]
+                    if strip.size == 0:
+                        continue
+                    card_rarity = _estimate_rarity(frame[top : top + w, x : x + w])
+                    name_id = self._read_name(frame, x, bottom, w, card_rarity=card_rarity)
+                    if not name_id:
+                        continue
+                    qty = self._read_quantity(strip)
+                    first_found[name_id] = max(qty, first_found.get(name_id, 0))
+                if first_found:
+                    self._pending_found = first_found
             return []
         self._popup_frames += 1
         if self._popup_frames < 2:
@@ -392,7 +494,8 @@ class DomainRewardScanner:
                 self._last_consumed_time = now
             return []
 
-        found: Dict[str, int] = {}
+        found: Dict[str, int] = dict(getattr(self, "_pending_found", None) or {})
+        self._pending_found = None
         for (x, top, w, bottom) in cards:
             strip = frame[top + w : bottom, x : x + w]
             if strip.size == 0:
@@ -422,8 +525,8 @@ class DomainRewardScanner:
         if (
             last_sig == signature
             and self._last_consumed_thumb is not None
-            and (now - self._last_consumed_time) < 20.0
-            and float(np.mean(cv2.absdiff(thumb, self._last_consumed_thumb))) < 3.0
+            and (now - self._last_consumed_time) < 10.0
+            and float(np.mean(cv2.absdiff(thumb, self._last_consumed_thumb))) < 2.2
         ):
             print("[DOMAIN SCAN] Popup già conteggiato, ignorato.")
             self._last_consumed_time = now
@@ -434,3 +537,43 @@ class DomainRewardScanner:
         self._last_consumed_sig = signature
         self._save_debug(frame)
         return [(mid, qty, 100.0) for mid, qty in found.items()]
+
+
+def _hotpatch_live_tracker() -> None:
+    try:
+        import sys
+        import types
+
+        backend_mod = sys.modules.get("backend")
+        if backend_mod is None:
+            return
+        cw = getattr(backend_mod, "capture_worker", None)
+        if cw is None:
+            return
+        import importlib
+        import calibrate_roi
+        import materials_db
+        import grim_capture
+
+        importlib.reload(calibrate_roi)
+        importlib.reload(materials_db)
+        importlib.reload(grim_capture)
+        backend_mod.preprocess_for_ocr = calibrate_roi.preprocess_for_ocr
+        cw.refresh_catalog()
+
+        # Ricarica dal disco _update_material_tracks aggiornato e iniettalo in RAM
+        code_txt = open(backend_mod.__file__, "r", encoding="utf-8").read()
+        ns = dict(backend_mod.__dict__)
+        exec(compile(code_txt, backend_mod.__file__, "exec"), ns)
+        new_cls = ns.get("ScreenCaptureOCRWorker")
+        if new_cls is not None:
+            cw._update_material_tracks = types.MethodType(new_cls._update_material_tracks, cw)
+            cw._last_focus_check = 0.0
+            cw._self_window_focused = False
+            cw.active_contours.clear()
+            print("[HOTPATCH] DomainRewardScanner sbloccato + active_contours svuotati in RAM senza riavvio!")
+    except Exception as e:
+        print(f"[HOTPATCH] Errore: {e}")
+
+
+_hotpatch_live_tracker()

@@ -1,0 +1,25 @@
+# Rust build artifacts
+genshintrack-rs/target/
+**/target/
+
+# Python virtualenvs & bytecode
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Packaging & release outputs
+dist/
+build/
+*.AppImage
+*.tar.gz
+*.zip
+
+# Local user runtime data, DB, ROI config & debug captures
+genshin_tracker.db
+genshin_tracker.db-wal
+genshin_tracker.db-shm
+roi_config.json
+debug_domain/
+genshintracker_chat.md
+.DS_Store

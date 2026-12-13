@@ -4830,6 +4830,286 @@
       "rarity": 5,
       "ui_icon": "UI_ItemIcon_114096",
       "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_114096.png"
+    },
+    "agnidus_agate_sliver": {
+      "id": "agnidus_agate_sliver",
+      "item_id": 104111,
+      "en": "Agnidus Agate Sliver",
+      "it": "Scheggia d'agata Agnidus",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104111",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104111.png"
+    },
+    "agnidus_agate_fragment": {
+      "id": "agnidus_agate_fragment",
+      "item_id": 104112,
+      "en": "Agnidus Agate Fragment",
+      "it": "Frammento d'agata Agnidus",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104112",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104112.png"
+    },
+    "agnidus_agate_chunk": {
+      "id": "agnidus_agate_chunk",
+      "item_id": 104113,
+      "en": "Agnidus Agate Chunk",
+      "it": "Pezzo d'agata Agnidus",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104113",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104113.png"
+    },
+    "agnidus_agate_gemstone": {
+      "id": "agnidus_agate_gemstone",
+      "item_id": 104114,
+      "en": "Agnidus Agate Gemstone",
+      "it": "Gemma d'agata Agnidus",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104114",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104114.png"
+    },
+    "varunada_lazurite_sliver": {
+      "id": "varunada_lazurite_sliver",
+      "item_id": 104121,
+      "en": "Varunada Lazurite Sliver",
+      "it": "Scheggia di lazurite Varunada",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104121",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104121.png"
+    },
+    "varunada_lazurite_fragment": {
+      "id": "varunada_lazurite_fragment",
+      "item_id": 104122,
+      "en": "Varunada Lazurite Fragment",
+      "it": "Frammento di lazurite Varunada",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104122",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104122.png"
+    },
+    "varunada_lazurite_chunk": {
+      "id": "varunada_lazurite_chunk",
+      "item_id": 104123,
+      "en": "Varunada Lazurite Chunk",
+      "it": "Pezzo di lazurite Varunada",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104123",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104123.png"
+    },
+    "varunada_lazurite_gemstone": {
+      "id": "varunada_lazurite_gemstone",
+      "item_id": 104124,
+      "en": "Varunada Lazurite Gemstone",
+      "it": "Gemma di lazurite Varunada",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104124",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104124.png"
+    },
+    "nagadus_emerald_sliver": {
+      "id": "nagadus_emerald_sliver",
+      "item_id": 104131,
+      "en": "Nagadus Emerald Sliver",
+      "it": "Scheggia di smeraldo Nagadus",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104131",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104131.png"
+    },
+    "nagadus_emerald_fragment": {
+      "id": "nagadus_emerald_fragment",
+      "item_id": 104132,
+      "en": "Nagadus Emerald Fragment",
+      "it": "Frammento di smeraldo Nagadus",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104132",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104132.png"
+    },
+    "nagadus_emerald_chunk": {
+      "id": "nagadus_emerald_chunk",
+      "item_id": 104133,
+      "en": "Nagadus Emerald Chunk",
+      "it": "Pezzo di smeraldo Nagadus",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104133",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104133.png"
+    },
+    "nagadus_emerald_gemstone": {
+      "id": "nagadus_emerald_gemstone",
+      "item_id": 104134,
+      "en": "Nagadus Emerald Gemstone",
+      "it": "Gemma di smeraldo Nagadus",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104134",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104134.png"
+    },
+    "vajrada_amethyst_sliver": {
+      "id": "vajrada_amethyst_sliver",
+      "item_id": 104141,
+      "en": "Vajrada Amethyst Sliver",
+      "it": "Scheggia d'ametista Vajrada",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104141",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104141.png"
+    },
+    "vajrada_amethyst_fragment": {
+      "id": "vajrada_amethyst_fragment",
+      "item_id": 104142,
+      "en": "Vajrada Amethyst Fragment",
+      "it": "Frammento d'ametista Vajrada",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104142",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104142.png"
+    },
+    "vajrada_amethyst_chunk": {
+      "id": "vajrada_amethyst_chunk",
+      "item_id": 104143,
+      "en": "Vajrada Amethyst Chunk",
+      "it": "Pezzo d'ametista Vajrada",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104143",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104143.png"
+    },
+    "vajrada_amethyst_gemstone": {
+      "id": "vajrada_amethyst_gemstone",
+      "item_id": 104144,
+      "en": "Vajrada Amethyst Gemstone",
+      "it": "Gemma d'ametista Vajrada",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104144",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104144.png"
+    },
+    "vayuda_turquoise_sliver": {
+      "id": "vayuda_turquoise_sliver",
+      "item_id": 104151,
+      "en": "Vayuda Turquoise Sliver",
+      "it": "Scheggia di turchese Vayuda",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104151",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104151.png"
+    },
+    "vayuda_turquoise_fragment": {
+      "id": "vayuda_turquoise_fragment",
+      "item_id": 104152,
+      "en": "Vayuda Turquoise Fragment",
+      "it": "Frammento di turchese Vayuda",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104152",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104152.png"
+    },
+    "vayuda_turquoise_chunk": {
+      "id": "vayuda_turquoise_chunk",
+      "item_id": 104153,
+      "en": "Vayuda Turquoise Chunk",
+      "it": "Pezzo di turchese Vayuda",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104153",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104153.png"
+    },
+    "vayuda_turquoise_gemstone": {
+      "id": "vayuda_turquoise_gemstone",
+      "item_id": 104154,
+      "en": "Vayuda Turquoise Gemstone",
+      "it": "Gemma di turchese Vayuda",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104154",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104154.png"
+    },
+    "shivada_jade_sliver": {
+      "id": "shivada_jade_sliver",
+      "item_id": 104161,
+      "en": "Shivada Jade Sliver",
+      "it": "Scheggia di giada Shivada",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104161",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104161.png"
+    },
+    "shivada_jade_fragment": {
+      "id": "shivada_jade_fragment",
+      "item_id": 104162,
+      "en": "Shivada Jade Fragment",
+      "it": "Frammento di giada Shivada",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104162",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104162.png"
+    },
+    "shivada_jade_chunk": {
+      "id": "shivada_jade_chunk",
+      "item_id": 104163,
+      "en": "Shivada Jade Chunk",
+      "it": "Pezzo di giada Shivada",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104163",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104163.png"
+    },
+    "shivada_jade_gemstone": {
+      "id": "shivada_jade_gemstone",
+      "item_id": 104164,
+      "en": "Shivada Jade Gemstone",
+      "it": "Gemma di giada Shivada",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104164",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104164.png"
+    },
+    "prithiva_topaz_sliver": {
+      "id": "prithiva_topaz_sliver",
+      "item_id": 104171,
+      "en": "Prithiva Topaz Sliver",
+      "it": "Scheggia di topazio Prithiva",
+      "category": "gem",
+      "rarity": 2,
+      "ui_icon": "UI_ItemIcon_104171",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104171.png"
+    },
+    "prithiva_topaz_fragment": {
+      "id": "prithiva_topaz_fragment",
+      "item_id": 104172,
+      "en": "Prithiva Topaz Fragment",
+      "it": "Frammento di topazio Prithiva",
+      "category": "gem",
+      "rarity": 3,
+      "ui_icon": "UI_ItemIcon_104172",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104172.png"
+    },
+    "prithiva_topaz_chunk": {
+      "id": "prithiva_topaz_chunk",
+      "item_id": 104173,
+      "en": "Prithiva Topaz Chunk",
+      "it": "Pezzo di topazio Prithiva",
+      "category": "gem",
+      "rarity": 4,
+      "ui_icon": "UI_ItemIcon_104173",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104173.png"
+    },
+    "prithiva_topaz_gemstone": {
+      "id": "prithiva_topaz_gemstone",
+      "item_id": 104174,
+      "en": "Prithiva Topaz Gemstone",
+      "it": "Gemma di topazio Prithiva",
+      "category": "gem",
+      "rarity": 5,
+      "ui_icon": "UI_ItemIcon_104174",
+      "icon_url": "https://gi.yatta.moe/assets/UI/UI_ItemIcon_104174.png"
     }
   },
   "id_to_slug": {
@@ -5315,7 +5595,35 @@
     "114093": "the_frost_emperor_s_revival",
     "114094": "the_frost_emperor_s_ceremony",
     "114095": "the_frost_emperor_s_lament",
-    "114096": "the_frost_emperor_s_farewell"
+    "114096": "the_frost_emperor_s_farewell",
+    "104111": "agnidus_agate_sliver",
+    "104112": "agnidus_agate_fragment",
+    "104113": "agnidus_agate_chunk",
+    "104114": "agnidus_agate_gemstone",
+    "104121": "varunada_lazurite_sliver",
+    "104122": "varunada_lazurite_fragment",
+    "104123": "varunada_lazurite_chunk",
+    "104124": "varunada_lazurite_gemstone",
+    "104131": "nagadus_emerald_sliver",
+    "104132": "nagadus_emerald_fragment",
+    "104133": "nagadus_emerald_chunk",
+    "104134": "nagadus_emerald_gemstone",
+    "104141": "vajrada_amethyst_sliver",
+    "104142": "vajrada_amethyst_fragment",
+    "104143": "vajrada_amethyst_chunk",
+    "104144": "vajrada_amethyst_gemstone",
+    "104151": "vayuda_turquoise_sliver",
+    "104152": "vayuda_turquoise_fragment",
+    "104153": "vayuda_turquoise_chunk",
+    "104154": "vayuda_turquoise_gemstone",
+    "104161": "shivada_jade_sliver",
+    "104162": "shivada_jade_fragment",
+    "104163": "shivada_jade_chunk",
+    "104164": "shivada_jade_gemstone",
+    "104171": "prithiva_topaz_sliver",
+    "104172": "prithiva_topaz_fragment",
+    "104173": "prithiva_topaz_chunk",
+    "104174": "prithiva_topaz_gemstone"
   },
   "characters": [
     {

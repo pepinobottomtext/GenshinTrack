@@ -1,0 +1,23 @@
+[package]
+name = "genshintrack-rs"
+version = "7.2.0"
+edition = "2021"
+description = "GenshinTrack Native Rust Desktop Application & In-Game HUD Overlay (egui / eframe)"
+
+[dependencies]
+eframe = { version = "0.29", default-features = true, features = ["glow", "wayland", "x11"] }
+egui = "0.29"
+egui_extras = { version = "0.29", features = ["all_loaders", "image"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+strsim = "0.11"
+ureq = { version = "2.10", features = ["json"] }
+chrono = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

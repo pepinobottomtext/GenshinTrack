@@ -51,23 +51,57 @@ def save_roi(cap: GrimRoiCapture, threshold_val: int) -> None:
 
 def preprocess_for_ocr(frame: np.ndarray, threshold_val: int = 215) -> np.ndarray:
     """
-    Isola i caratteri bianchi della notifica di drop di Genshin dallo sfondo 3D.
-    Se la ROI è già grande (es. 1440p), evita un upscaling eccessivo che rallenta l'OCR.
+    Motore Ibrido di Binarizzazione Multi-Rarità (1★..5★) per i banner di raccolta di Genshin Impact:
+      1. Soglia primaria sul bianco pieno dei caratteri (1★).
+      2. Filtro Morfologico Top-Hat (17x17) su scala di grigi: isola i tratti sottili ad alto contrasto locale
+         (es. il '× 2', '× 5' nella coda sfumata a destra dei nomi lunghi o durante il fade-in/out e sopra neve).
+      3. Canali HSV Multi-Rarità filtrati dal Top-Hat sul canale V (luminosità) e con rimozione delle aree solide
+         9x9 (es. cielo, erba, icone): isola con precisione il testo colorato di:
+           - 2★ Verde (Schegge elementali / Sliver, mob drop 2★)
+           - 3★ Blu (Frammenti elementali / Fragment, mob drop 3★)
+           - 4★ Viola/Lilla (Pezzi elementali / Chunk, materiali Boss del Mondo 4★)
+           - 5★ Oro/Ambra (Gemme elementali / Gemstone, drop 5★)
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, threshold_val, 255, cv2.THRESH_BINARY)
-    # I nomi dei materiali 4★ (viola/lilla, es. 'Shattered Stability Anchor' dei Boss del Mondo)
-    # hanno luminanza ~190-205: sotto la soglia del bianco. Li recuperiamo col canale V (HSV):
-    # testo lilla = tonalità 125..158, saturazione 40..140, luminosità >= 228.
-    # (I nomi 5★ oro superano già la soglia del grigio; lo sfondo ghiaccio/neve è azzurro, hue 85..115.)
+
+    k17 = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 17))
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k17)
+    local_text = ((tophat >= 42) & (gray >= 165)).astype(np.uint8) * 255
+    binary = cv2.bitwise_or(binary, local_text)
+
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    purple = cv2.inRange(hsv, (125, 40, 228), (158, 140, 255))
-    # Rimuove le aree viola PIENE (sfondo dell'icona 4★): restano solo i tratti sottili dei caratteri,
-    # altrimenti il riquadro dell'icona gonfia l'altezza della riga oltre il limite e la riga viene scartata.
-    solid = cv2.morphologyEx(purple, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
-    if cv2.countNonZero(solid):
-        purple = cv2.bitwise_and(purple, cv2.bitwise_not(cv2.dilate(solid, np.ones((5, 5), np.uint8))))
+    v_ch = hsv[:, :, 2]
+    v_tophat = cv2.morphologyEx(v_ch, cv2.MORPH_TOPHAT, k17)
+    local_v_mask = (v_tophat >= 28).astype(np.uint8) * 255
+
+    k9 = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    k5 = np.ones((5, 5), np.uint8)
+
+    # 4★ Viola/Lilla (Boss 4★ & Pezzi/Chunk elementali): supporta sia contrasto puro che locale
+    purple = cv2.inRange(hsv, (125, 40, 218), (158, 155, 255))
+    solid_p = cv2.morphologyEx(purple, cv2.MORPH_OPEN, k9)
+    if cv2.countNonZero(solid_p):
+        purple = cv2.bitwise_and(purple, cv2.bitwise_not(cv2.dilate(solid_p, k5)))
     binary = cv2.bitwise_or(binary, purple)
+
+    # 2★ Verde (Sliver), 3★ Blu (Fragment), 5★ Oro (Gemstone): protetti da local_v_mask + rimozione aree solide
+    # così cielo blu, erba verde o luce solare non generano mai rumore, mentre il testo sopra il banner scuro
+    # emerge nitidamente.
+    colored_text = cv2.bitwise_or(
+        cv2.inRange(hsv, (58, 52, 185), (94, 195, 255)),   # 2★ Verde
+        cv2.inRange(hsv, (95, 55, 195), (122, 215, 255)),  # 3★ Blu
+    )
+    colored_text = cv2.bitwise_or(
+        colored_text,
+        cv2.inRange(hsv, (12, 85, 210), (34, 225, 255)),   # 5★ Oro/Ambra
+    )
+    colored_text = cv2.bitwise_and(colored_text, local_v_mask)
+    solid_c = cv2.morphologyEx(colored_text, cv2.MORPH_OPEN, k9)
+    if cv2.countNonZero(solid_c):
+        colored_text = cv2.bitwise_and(colored_text, cv2.bitwise_not(cv2.dilate(solid_c, k5)))
+    binary = cv2.bitwise_or(binary, colored_text)
+
     h, w = binary.shape[:2]
     if h < 220 and w < 450:
         return cv2.resize(binary, (0, 0), fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)

@@ -240,8 +240,8 @@ def _build_family_lookup() -> Dict[str, Dict[str, Any]]:
     )
     lookup: Dict[str, Dict[str, Any]] = {}
 
-    # 1. Categorie a set multi-rarità
-    for cat, step in (("mob_drop", 3), ("talent", 3), ("weapon_material", 4)):
+    # 1. Categorie a set multi-rarità (Mob 3x, Talenti 3x, Dominio Armi 4x, Gemme Elementali 4x)
+    for cat, step in (("mob_drop", 3), ("talent", 3), ("weapon_material", 4), ("gem", 4)):
         sub = [
             (slug, info)
             for slug, info in sorted_items
@@ -390,7 +390,9 @@ def sync_catalog_with_yatta() -> Dict[str, Any]:
         if str(iid_str) in id_to_slug:
             continue
         ytype = str(info.get("type") or "")
-        if ytype.startswith("localSpecialty"):
+        if str(iid_str).startswith("1041") and not str(iid_str).startswith("10410"):
+            cat = "gem"
+        elif ytype.startswith("localSpecialty"):
             cat = "local_specialty"
         elif ytype == "characterTalentMaterial":
             cat = "talent"
@@ -400,6 +402,8 @@ def sync_catalog_with_yatta() -> Dict[str, Any]:
             cat = "boss"
         elif ytype == "weaponAscensionMaterial":
             cat = "weapon_material"
+        elif ytype == "characterAscensionMaterial" and not str(iid_str).startswith("10410"):
+            cat = "gem"
         else:
             continue
 
@@ -618,14 +622,13 @@ def fetch_yatta_upgrade_template(kind: str, query_str: str) -> Dict[str, Any]:
     ui_icon = matched_entry.get("ui_icon", "")
     local_avatar = download_ui_icon(ui_icon, f"{prefix}_{slug}.png") or matched_entry.get("avatar_url", "")
 
-    # Somma costItems da promote[1..6]
+    # Somma costItems da promote[1..6] (include anche le Gemme Elementali 10411x..10417x, esclude solo Diamante Viaggiatore 10410x)
     totals_by_item_id: Dict[str, int] = {}
     promote_list = (detail.get("upgrade") or {}).get("promote") or []
     for p in promote_list:
         cost_items = p.get("costItems") or {}
         for item_id_str, cnt in cost_items.items():
-            # Esclude le schegge/gemme elementali (1041xx) per lasciare solo specialità, boss, dominio armi e drop mob
-            if item_id_str.startswith("1041"):
+            if item_id_str.startswith("10410"):
                 continue
             totals_by_item_id[item_id_str] = totals_by_item_id.get(item_id_str, 0) + int(cnt)
 
@@ -752,8 +755,8 @@ class ScreenCaptureOCRWorker:
       7. Scanner del popup centrale delle ricompense di Domini / Boss Settimanali.
     """
 
-    IDLE_SLEEP = 0.18
-    ACTIVE_SLEEP = 0.04
+    IDLE_SLEEP = 0.09
+    ACTIVE_SLEEP = 0.028
     DOMAIN_INTERVAL = 0.25
     BROADCAST_COALESCE = 0.30
 
@@ -780,6 +783,8 @@ class ScreenCaptureOCRWorker:
         self.bag_cap: Optional[Any] = None
         self.inventory_scanner: Optional[Any] = None
         self._ocr_lock = threading.Lock()
+        self._last_focus_check: float = 0.0
+        self._self_window_focused: bool = False
         self.refresh_catalog()
 
     def refresh_catalog(self) -> None:
@@ -938,7 +943,7 @@ class ScreenCaptureOCRWorker:
     def _domain_candidates(self) -> List[Dict[str, Any]]:
         return [
             m for m in db.get_all_materials()
-            if m.get("category") in ("talent", "boss", "weapon_material")
+            if m.get("category") in ("talent", "boss", "weapon_material", "gem")
         ]
 
     def _build_full_screen_capture(self, loot_cap: Any) -> Optional[Any]:
@@ -1157,12 +1162,19 @@ class ScreenCaptureOCRWorker:
         now: float,
     ) -> None:
         """
-        Traccia le righe visibili di uno specifico materiale `mat_id` ordinate dall'alto verso il basso:
-          - Le righe già presenti possono solo restare alla stessa quota Y o scorrere verso l'alto.
-          - Se una riga aveva già una cifra esplicita letta (es. '× 2') e ne compare una con cifra
-            esplicita diversa (es. '× 3' o '× 5') dopo >0.25s, sono due drop distinti!
-          - Se una riga inizialmente senza cifra (tagliata in ingresso) mostra la cifra entro 0.8s,
-            accredita solo la differenza (`+corr`).
+        Tracker cinematico basato sul comportamento reale della pila di notifiche di Genshin Impact:
+          1. In Genshin Impact ogni NUOVO drop raccolto entra SEMPRE dal basso (a quota Y maggiore o uguale
+             a quella delle righe precedenti, oppure fa ripartire la pila dopo che è sparita).
+          2. Una riga che si sposta verso l'ALTO (Y più piccola di una traccia attiva esistente, `ry < tr['y']`)
+             NON è MAI un nuovo drop: è sempre una riga già contata che sta risalendo perché le righe sopra
+             di lei sono scadute dopo ~2.5s!
+          3. Quindi:
+             - Accoppiamo le righe visibili dall'alto verso il basso (`ry` crescente) alle tracce attive
+               (`tr['y']` crescente) permettendo a una traccia attiva di risalire di qualsiasi quantità
+               (`-22 <= tr['y'] - ry <= 340`) finché la pila è attiva;
+             - Se rimangono righe non accoppiate (es. sono visibili più righe contemporaneamente di quante
+               ne avevamo tracciate, oppure è comparsa una nuova riga più in basso / allo stesso slot dopo
+               che la precedente è salita), vengono contate come nuovi drop!
         """
         rows_sorted = sorted(rows, key=lambda r: r[0])
         merged_rows: List[tuple[float, int, str, bool]] = []
@@ -1177,53 +1189,56 @@ class ScreenCaptureOCRWorker:
         mat_tracks = [tr for tr in self.active_contours if tr.get("mat_id") == mat_id]
         mat_tracks.sort(key=lambda tr: tr["y"])
 
+        # Se tutte le righe visibili di questo materiale erano scomparse da >= 2.25s (o se una traccia
+        # non si vede da >= 3.8s), la pila precedente è ormai sparita: azzerala per il prossimo mob!
+        mat_tracks = [tr for tr in mat_tracks if (now - float(tr.get("last_seen", 0.0))) < 3.80]
+        if mat_tracks and all((now - float(tr.get("last_seen", 0.0))) >= 2.25 for tr in mat_tracks):
+            self.active_contours = [tr for tr in self.active_contours if tr.get("mat_id") != mat_id]
+            mat_tracks = []
+        else:
+            self.active_contours = [
+                tr for tr in self.active_contours if tr.get("mat_id") != mat_id
+            ] + mat_tracks
+
+        # Accoppiamento monotono dall'alto verso il basso:
+        # Ogni riga `r_idx` può agganciarsi a una traccia `t_idx` che si trovava alla stessa quota o più in basso
+        # (`tr['y'] >= ry - 22`), dando priorità allo spostamento coerente più piccolo.
+        # IMPORTANTE: se una traccia NON viene vista in questo frame (es. occultata per 0.2s da un effetto),
+        # NON può essere "rubata" da un NUOVO drop che compare in basso mentre lei stava salendo:
+        # una traccia vista da > 0.35s a quota più alta NON può scendere, e una traccia che non si vede da > 0.22s
+        # non può fare un salto verso l'alto > 68px se compare solo 1 riga isolata dopo una pausa!
+        used_t: Set[int] = set()
         best_pairs: List[tuple[int, int]] = []
-        best_score = -1e9
 
-        candidate_shifts = {0.0}
-        for tr in mat_tracks:
-            for ry, _, _, _ in merged_rows:
-                d = tr["y"] - ry
-                if -24.0 <= d <= 275.0:
-                    candidate_shifts.add(round(d / 4.0) * 4.0)
-
-        for d in candidate_shifts:
-            pairs: List[tuple[int, int]] = []
-            used_t: Set[int] = set()
-            err_sum = 0.0
-            for r_idx, (ry, rqty, _, rdig) in enumerate(merged_rows):
-                best_t = None
-                best_err = 26.0
-                for t_idx, tr in enumerate(mat_tracks):
-                    if t_idx in used_t:
-                        continue
-                    # Se la traccia aveva già una quantità esplicita stabile (es. × 2 da >0.25s)
-                    # e la nuova riga ha una quantità esplicita diversa (es. × 3 o × 5) ed è a quota diversa,
-                    # non accoppiarle come se fossero la stessa riga!
-                    if (
-                        tr.get("has_digit")
-                        and rdig
-                        and rqty != tr.get("qty")
-                        and (now - tr.get("first_seen", now)) > 0.25
-                        and abs(tr["y"] - ry) > 18.0
-                    ):
-                        continue
-                    raw_shift = tr["y"] - ry
-                    if raw_shift < -24.0 or raw_shift > 275.0:
-                        continue
-                    err = abs(raw_shift - d)
-                    if err < best_err:
-                        best_err = err
-                        best_t = t_idx
-                if best_t is not None:
-                    pairs.append((r_idx, best_t))
-                    used_t.add(best_t)
-                    err_sum += best_err
-
-            score = len(pairs) * 100.0 - err_sum - abs(d) * 0.02
-            if score > best_score:
-                best_score = score
-                best_pairs = pairs
+        for r_idx, (ry, rqty, _, rdig) in enumerate(merged_rows):
+            best_t = None
+            best_cost = 1e9
+            for t_idx, tr in enumerate(mat_tracks):
+                if t_idx in used_t:
+                    continue
+                dt = max(0.0, now - float(tr.get("last_seen", now)))
+                age = max(0.0, now - float(tr.get("first_seen", now)))
+                raw_shift = float(tr["y"]) - ry  # positivo = la riga è salita verso l'alto
+                # Una riga può oscillare verso il basso al massimo di 14px (stesso slot); se ry è > 14px più in basso
+                # della traccia (raw_shift < -14), è SEMPRE una NUOVA riga entrata nello slot inferiore!
+                if raw_shift < -14.0 or raw_shift > 340.0:
+                    continue
+                # Se la traccia si trova nello STESSO slot (|raw_shift| <= 24px), ma era già nata da >= 1.15s
+                # e c'è stato uno stacco di lettura (dt >= 0.28s, cioè il vecchio banner si è chiuso e un NUOVO
+                # mob/drop è comparso nello stesso slot y=186 o y=314!), NON riciclare la vecchia traccia!
+                if abs(raw_shift) <= 26.0 and age >= 1.15 and dt >= 0.28:
+                    continue
+                # Se la vecchia traccia NON veniva più vista da > 0.35s (perché era già salita/scaduta)
+                # non permetterle di saltare in alto e mangiarsi il nuovo drop!
+                if dt > 0.35 and raw_shift > 36.0:
+                    continue
+                cost = abs(raw_shift)
+                if cost < best_cost:
+                    best_cost = cost
+                    best_t = t_idx
+            if best_t is not None:
+                best_pairs.append((r_idx, best_t))
+                used_t.add(best_t)
 
         matched_r_indices = {r_idx for r_idx, _ in best_pairs}
         for r_idx, t_idx in best_pairs:
@@ -1231,12 +1246,20 @@ class ScreenCaptureOCRWorker:
             tr = mat_tracks[t_idx]
             tr["y"] = ry
             tr["last_seen"] = now
-            if rqty > tr.get("qty", 1) and (
-                not tr.get("has_digit", False) or (now - tr.get("first_seen", now)) <= 0.45
+            # Correzione quantità (+corr):
+            # 1) Se nel primissimo frame la riga non aveva ancora la cifra e poi compare (1..9);
+            # 2) Oppure se nel primo frame di fade-in un '2' o '3' sbiadito è stato letto come '1'
+            #    e entro 0.65s viene letto nitidamente come 2..8 (`rqty > tr['qty']` con `tr['qty'] == 1`).
+            if (
+                rdig
+                and 2 <= rqty <= 8
+                and (not tr.get("has_digit", False) or int(tr.get("qty", 1)) == 1)
+                and rqty > int(tr.get("qty", 1))
+                and (now - float(tr.get("first_seen", now))) <= 0.65
             ):
                 diff_qty = rqty - int(tr.get("qty", 1))
                 tr["qty"] = rqty
-                tr["has_digit"] = tr.get("has_digit", False) or rdig
+                tr["has_digit"] = True
                 self._queue_loot(mat_id, diff_qty, f"{rraw} [+{diff_qty} corr y={ry:.0f}]")
 
         for r_idx, (ry, rqty, rraw, rdig) in enumerate(merged_rows):
@@ -1387,6 +1410,23 @@ class ScreenCaptureOCRWorker:
                 time.sleep(0.18)
                 continue
 
+            # Protezione anti-auto-scansione: se la finestra attualmente attiva/in primo piano è
+            # GenshinTrack stesso (es. l'utente sta guardando la tab Obiettivi, Inventario o Storico Drop
+            # sopra la ROI del monitor di gioco), sospende la lettura OCR così non legge i propri stessi testi!
+            if (now - self._last_focus_check) >= 0.25:
+                self._last_focus_check = now
+                try:
+                    from grim_capture import is_genshin_track_active_window
+
+                    self._self_window_focused = is_genshin_track_active_window()
+                except Exception:
+                    self._self_window_focused = False
+
+            if self._self_window_focused:
+                self.active_contours.clear()
+                time.sleep(0.25)
+                continue
+
             frame = cap.capture_roi()
             if frame is None:
                 time.sleep(self.IDLE_SLEEP)
@@ -1400,20 +1440,22 @@ class ScreenCaptureOCRWorker:
                 and (now - c.get("first_seen", now)) < self.row_max_life_sec
             ]
 
+            # Controlla SEMPRE il popup centrale dei Domini ogni DOMAIN_INTERVAL (0.25s),
+            # indipendentemente da eventuali tracce o falsi positivi residui nella ROI sinistra!
+            if domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= self.DOMAIN_INTERVAL:
+                last_domain_check = now
+                try:
+                    with self._ocr_lock:
+                        dom_items = domain_scanner.process(domain_cap.capture_roi())
+                    for mat_id, qty, score in dom_items:
+                        print(f"[DOMAIN DROP] {mat_id} x{qty} (score={score:.1f})")
+                        self._queue_loot(mat_id, qty, f"domain_popup score={score:.1f}")
+                except Exception as e:
+                    print(f"[DOMAIN SCAN] Errore: {e}")
+
             processed = preprocess_for_ocr(frame, threshold_val=threshold_val)
             bright_ratio = np.count_nonzero(processed) / float(processed.size)
             if bright_ratio < 0.0012 or bright_ratio > 0.45:
-                # Controlla il popup centrale dei Domini solo quando non stanno scorrendo righe a sinistra
-                if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= self.DOMAIN_INTERVAL:
-                    last_domain_check = now
-                    try:
-                        with self._ocr_lock:
-                            dom_items = domain_scanner.process(domain_cap.capture_roi())
-                        for mat_id, qty, score in dom_items:
-                            print(f"[DOMAIN DROP] {mat_id} x{qty} (score={score:.1f})")
-                            self._queue_loot(mat_id, qty, f"domain_popup score={score:.1f}")
-                    except Exception as e:
-                        print(f"[DOMAIN SCAN] Errore: {e}")
                 time.sleep(self.IDLE_SLEEP if not self.active_contours else self.ACTIVE_SLEEP)
                 continue
 
@@ -1474,22 +1516,8 @@ class ScreenCaptureOCRWorker:
 
             if detected_by_mat:
                 self._last_any_row_seen = now
-            elif self.active_contours and (now - self._last_any_row_seen) >= 1.25:
+            elif self.active_contours and (now - self._last_any_row_seen) >= 2.25:
                 self.active_contours.clear()
-
-            # Controlla il popup centrale dei Domini quando non ci sono drop RICONOSCIUTI in scorrimento a sinistra.
-            # NB: non si guarda più `line_boxes`: testo qualsiasi nella ROI sinistra (es. "Leaving in 974 second(s)"
-            # sotto il popup, nomi di altri giocatori in co-op) bloccava per sempre lo scanner centrale.
-            if not self.active_contours and domain_scanner is not None and domain_cap is not None and (now - last_domain_check) >= self.DOMAIN_INTERVAL:
-                last_domain_check = now
-                try:
-                    with self._ocr_lock:
-                        dom_items = domain_scanner.process(domain_cap.capture_roi())
-                    for mat_id, qty, score in dom_items:
-                        print(f"[DOMAIN DROP] {mat_id} x{qty} (score={score:.1f})")
-                        self._queue_loot(mat_id, qty, f"domain_popup score={score:.1f}")
-                except Exception as e:
-                    print(f"[DOMAIN SCAN] Errore: {e}")
 
             time.sleep(self.ACTIVE_SLEEP if (self.active_contours or line_boxes) else self.IDLE_SLEEP)
 
@@ -1508,11 +1536,11 @@ async def lifespan(app: FastAPI):
     # Avvia controllo automatico nuove patch / nuovi PG e Armi in background senza rallentare l'avvio
     threading.Thread(target=sync_catalog_with_yatta, daemon=True, name="Yatta-AutoSync").start()
 
-    # Pre-scarica le icone di Libri Talenti / Boss / Materiali Armi (servono allo scanner dei Domini)
+    # Pre-scarica le icone di Libri Talenti / Boss / Materiali Armi / Gemme Elementali (servono allo scanner Domini/Zaino)
     def _prefetch_domain_icons() -> None:
         icons_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "icons")
         for m in db.get_all_materials():
-            if m.get("category") in ("talent", "boss", "weapon_material"):
+            if m.get("category") in ("talent", "boss", "weapon_material", "gem"):
                 if not os.path.exists(os.path.join(icons_dir, f"{m['id']}.png")):
                     try:
                         ensure_material_local_icon(m["id"])
@@ -1852,6 +1880,15 @@ def _sync_characters_from_enka_uid(uid: str) -> Dict[str, Any]:
         # Scala i target sottraendo i materiali già spesi fino alla fase promote_lv (0..6)
         asc_spent_spec = {0: 0, 1: 3, 2: 13, 3: 33, 4: 63, 5: 108, 6: 168}.get(promote_lv, 0)
         asc_spent_boss = {0: 0, 1: 0, 2: 2, 3: 6, 4: 14, 5: 26, 6: 46}.get(promote_lv, 0)
+        asc_spent_gem = {
+            0: (0, 0, 0, 0),
+            1: (1, 0, 0, 0),
+            2: (1, 3, 0, 0),
+            3: (1, 9, 0, 0),
+            4: (1, 9, 3, 0),
+            5: (1, 9, 9, 0),
+            6: (1, 9, 9, 6),
+        }.get(promote_lv, (0, 0, 0, 0))
 
         scaled_goals: List[Dict[str, Any]] = []
         for g in tpl.get("goals", []):
@@ -1861,6 +1898,11 @@ def _sync_characters_from_enka_uid(uid: str) -> Dict[str, Any]:
                 rem = max(0, tgt - asc_spent_spec)
             elif cat == "boss":
                 rem = max(0, tgt - asc_spent_boss)
+            elif cat == "gem":
+                f_meta = MAT_FAMILY_LOOKUP.get(g["material_id"])
+                t_idx = int(f_meta["tier_index"]) if f_meta else 0
+                spent_g = asc_spent_gem[t_idx] if 0 <= t_idx < 4 else 0
+                rem = max(0, tgt - spent_g)
             else:
                 rem = tgt
             if rem > 0:
